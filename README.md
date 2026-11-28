@@ -57,6 +57,6 @@ const pdf = await generarGuias([pedido], { version: 'tinta' });   // Buffer
 res.type('application/pdf').send(pdf);
 ```
 
-Campos de cada pedido: `codigo`, `nombre`, `telefono`, `direccion`, `notas`, `zona`, `municipio` (`bogota` · `funza` · `soacha`), `cobro` (0 = pagado).
+Campos de cada pedido: `codigo`, `nombre`, `telefono`, `direccion`, `notas`, `zona`, `area` (`bogota` · `funza` · `soacha`), `cobro` (0 = pagado).
 
 Los códigos de barras de los PDF de ejemplo se probaron con un lector (zbar) y se leen bien.

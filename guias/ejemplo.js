@@ -9,9 +9,9 @@ const { formatear, sugerirPrefijo } = require('./codigos');
 const prefijo = sugerirPrefijo('Camilo Restrepo');   // CRE
 const pedidos = [
   { codigo: formatear(prefijo, 42), nombre: 'Andrea Gómez', telefono: '3001234567', direccion: 'Calle 72 #10-34, apto 501',
-    notas: 'Portería, preguntar por Sr. Gómez', zona: 'Chapinero', municipio: 'bogota', cobro: 45000 },
+    notas: 'Portería, preguntar por Sr. Gómez', zona: 'Chapinero', area: 'bogota', cobro: 45000 },
   { codigo: formatear(prefijo, 43), nombre: 'Julián Ríos', telefono: '3104445566', direccion: 'Carrera 15 #8-21, casa 4, conjunto Los Robles',
-    zona: 'Funza centro', municipio: 'funza', cobro: 0 },
+    zona: 'Funza centro', area: 'funza', cobro: 0 },
 ];
 
 (async () => {

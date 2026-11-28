@@ -49,7 +49,7 @@ test('Code 128 termina en barra y tiene el largo esperado', () => {
 
 test('genera un PDF de 10 × 5 cm con una página por guía', async () => {
   const pedido = { codigo: 'CRE-0000042', nombre: 'Andrea Gómez', telefono: '3001234567', direccion: 'Calle 72 #10-34',
-    zona: 'Chapinero', municipio: 'bogota', cobro: 45000 };
+    zona: 'Chapinero', area: 'bogota', cobro: 45000 };
   for (const version of ['tinta', 'color']) {
     const pdf = await generarGuias([pedido, { ...pedido, codigo: 'CRE-0000043', cobro: 0 }], { version });
     const texto = pdf.toString('latin1');

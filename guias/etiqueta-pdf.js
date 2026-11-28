@@ -3,7 +3,7 @@
 //
 //  Dibuja la misma etiqueta que diseñó Branding (branding_loentrego/etiquetas):
 //    cabecera con logo y código · destinatario a la izquierda ·
-//    destino (zona y municipio) y cobro a la derecha ·
+//    destino (zona y área) y cobro a la derecha ·
 //    franja con las muescas de la guía y el código de barras Code 128.
 //  Dos versiones:
 //    'tinta' → solo negro, para impresora térmica o láser (por defecto)
@@ -14,7 +14,7 @@
 //    const pdf = await generarGuias([pedido1, pedido2], { version: 'tinta' });  // Buffer, una guía por página
 //
 //  Campos de cada pedido (los mismos de PedidoDetalle en la API):
-//    codigo, nombre, telefono, direccion, notas, zona, municipio, cobro
+//    codigo, nombre, telefono, direccion, notas, zona, area, cobro
 //  Se usa PDFKit (sin navegador): rápido y liviano para el VPS.
 // =====================================================================
 'use strict';
@@ -34,7 +34,7 @@ const RECURSOS = path.join(__dirname, 'recursos');
 const LOGO = { tinta: path.join(RECURSOS, 'logo-negro.png'), color: path.join(RECURSOS, 'logo-blanco.png') };
 const LOGO_PROP = 374 / 1383;               // alto / ancho del logo
 
-const MUNICIPIOS = { bogota: 'Bogotá', funza: 'Funza', soacha: 'Soacha' };
+const AREAS = { bogota: 'Bogotá', funza: 'Funza', soacha: 'Soacha' };   // areas.id → nombre
 
 const TEMAS = {
   tinta: { fondo: null, texto: '#000000', suave: '#333333', acento: '#000000', linea: '#000000', lineaDash: false,
@@ -148,7 +148,7 @@ function dibujarGuia(doc, p, version) {
   let yl = yCuerpo + mm(2) + (altoCuerpo - destinoH - sep - cobroH) / 2;
   const r = mm(1.5);
 
-  // Destino: zona grande y municipio debajo, con el pin
+  // Destino: zona grande y área debajo, con el pin
   doc.save();
   if (t.destinoFondo) doc.roundedRect(xLado, yl, ladoW, destinoH, r).fillOpacity(t.destinoFondoOpacidad).fill(t.destinoFondo);
   doc.restore();
@@ -162,9 +162,10 @@ function dibujarGuia(doc, p, version) {
   icono(doc, ICONO_PIN, xLado + mm(2), yl + (destinoH - mm(4.2)) / 2, mm(4.2), t.pin, mm(0.38));
   doc.save().circle(xLado + mm(2) + mm(4.2) * 0.5, yl + (destinoH - mm(4.2)) / 2 + mm(4.2) * (10 / 24), mm(4.2) * (2.6 / 24))
     .lineWidth(mm(0.38)).strokeColor(t.pin).stroke().restore();
-  const municipio = MUNICIPIOS[p.municipio] || p.municipio || '';
-  const grande = p.zona || municipio || '';
-  const pequeno = p.zona ? municipio : 'Colombia';
+  const areaId = p.area ?? p.municipio;   // se acepta el nombre anterior
+  const area = AREAS[areaId] || areaId || '';
+  const grande = p.zona || area || '';
+  const pequeno = p.zona ? area : 'Colombia';
   const xt = xLado + mm(2 + 4.2 + 1.6), anchoT = xLado + ladoW - mm(2) - xt;
   letra(doc, 'Outfit-800', 3.5).fillColor(t.texto);
   doc.text(unaLinea(doc, grande, anchoT), xt, yl + mm(1.7), { lineBreak: false });
