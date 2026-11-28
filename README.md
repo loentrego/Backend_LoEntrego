@@ -25,21 +25,19 @@ Cada repartidor tiene un **prefijo de 3 letras** y su **propio contador**. El c�
 |---|---|---|
 | Camilo Restrepo | `CRE` | CRE-0000001, CRE-0000002… |
 | Laura Jiménez | `LJI` | LJI-0000001… |
-| (sin repartidor todavía) | `LOE` | secuencia general de la base |
+| (sin repartidor) | `LOE` | secuencia general de la base |
 
 - `sugerirPrefijo(nombre, usados)`: propone el prefijo con la inicial del nombre y dos letras del apellido, sin tildes y sin repetir. Si está ocupado, prueba otras combinaciones. `LOE` queda reservado.
 - `asignarPrefijo(db, repartidorId)`: se lo pone al repartidor si no tiene, por ejemplo al activarlo.
-- `siguienteCodigo(db, repartidorId)`: sube el contador del repartidor en la base (`UPDATE … RETURNING`) y devuelve el código. Debe ir en la misma transacción que crea el pedido; así dos pedidos simultáneos nunca reciben el mismo número.
+- **El número lo arma la base** al registrar el pedido, en un solo paso: zona por la dirección → repartidor de la zona → su contador + 1 → `CRE-0000042`. Así dos pedidos simultáneos nunca reciben el mismo número, y el backend no tiene que calcularlo antes (antes de guardar no sabe el repartidor). En el formulario de "Nuevo pedido" no aparece número: aparece cuando el pedido queda registrado.
 - El código **no cambia** si después se intercambia el repartidor, porque es el que ya va impreso.
 
 Columnas en la base (ver `tecnico_loentrego/db/esquema.sql`): `repartidores.prefijo` y `repartidores.contador_pedidos`.
 
 ```js
-const { siguienteCodigo } = require('./guias/codigos');
-await db.query('BEGIN');
-const codigo = await siguienteCodigo(db, repartidorId);       // 'CRE-0000042'
-await db.query('INSERT INTO pedidos (codigo, repartidor_id, …) VALUES ($1, $2, …)', [codigo, repartidorId]);
-await db.query('COMMIT');
+// El backend solo guarda el pedido y lee el número que le puso la base:
+const { rows: [p] } = await db.query('INSERT INTO pedidos (…) VALUES (…) RETURNING codigo', valores);
+const pdf = await generarGuias([{ ...datos, codigo: p.codigo }]);
 ```
 
 ### 2. PDF de la guía (`guias/etiqueta-pdf.js`)

@@ -6,11 +6,11 @@
 //  por ejemplo CRE-0000001 para el primer pedido de Camilo Restrepo.
 //  Se lee como Code 128 en la etiqueta.
 //
-//  · El contador sube en la base con un UPDATE … RETURNING dentro de la
-//    misma transacción que crea el pedido: dos pedidos a la vez nunca
-//    reciben el mismo número.
-//  · Si el pedido todavía no tiene repartidor, usa el prefijo LOE y la
-//    secuencia general de la base (pedidos_codigo_seq).
+//  · El número lo arma la BASE al registrar el pedido (pedido_al_crear):
+//    zona por la dirección → repartidor de la zona → su contador + 1.
+//    El backend no lo calcula antes, porque antes de guardar no sabe el repartidor.
+//  · Si el pedido no tiene repartidor, la base usa LOE y la secuencia general.
+//  · Aquí quedan: el prefijo de cada repartidor y leer/validar códigos.
 //  · El código no cambia si después se intercambia el repartidor: es el
 //    que ya va impreso en la guía.
 //
@@ -95,23 +95,4 @@ async function asignarPrefijo(db, repartidorId) {
   throw new Error('No se pudo asignar un prefijo');
 }
 
-/**
- * Siguiente código para un pedido nuevo. Debe llamarse dentro de la misma
- * transacción que inserta el pedido (BEGIN … INSERT … COMMIT).
- *  - con repartidor: sube su contador y usa su prefijo  → CRE-0000042
- *  - sin repartidor: secuencia general                    → LOE-0001043
- */
-async function siguienteCodigo(db, repartidorId) {
-  if (!repartidorId) {
-    const { rows: [s] } = await db.query(`SELECT nextval('pedidos_codigo_seq') AS n`);
-    return formatear(PREFIJO_GENERAL, Number(s.n));
-  }
-  const { rows: [r] } = await db.query(
-    `UPDATE repartidores SET contador_pedidos = contador_pedidos + 1
-      WHERE usuario_id = $1 AND prefijo IS NOT NULL
-      RETURNING prefijo, contador_pedidos`, [repartidorId]);
-  if (!r) throw new Error('El repartidor no existe o no tiene prefijo (asígnalo con asignarPrefijo)');
-  return formatear(r.prefijo, Number(r.contador_pedidos));
-}
-
-module.exports = { PREFIJO_GENERAL, DIGITOS, formatear, leer, esValido, sugerirPrefijo, asignarPrefijo, siguienteCodigo };
+module.exports = { PREFIJO_GENERAL, DIGITOS, formatear, leer, esValido, sugerirPrefijo, asignarPrefijo };

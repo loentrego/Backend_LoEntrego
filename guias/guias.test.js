@@ -2,7 +2,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { formatear, leer, esValido, sugerirPrefijo, siguienteCodigo } = require('./codigos');
+const { formatear, leer, esValido, sugerirPrefijo } = require('./codigos');
 const { generarGuias } = require('./etiqueta-pdf');
 const { anchos } = require('./code128');
 
@@ -25,20 +25,6 @@ test('prefijo sugerido a partir del nombre, sin repetir', () => {
   for (let i = 0; i < 40; i++) usados.push(sugerirPrefijo('Ana Ruiz', usados));
   assert.equal(new Set(usados).size, 40);
   assert.ok(usados.every((p) => /^[A-Z]{3}$/.test(p)));
-});
-
-test('siguienteCodigo usa el contador del repartidor o la secuencia general', async () => {
-  const consultas = [];
-  const db = { query: async (sql, v) => {
-    consultas.push(sql);
-    if (sql.includes('nextval')) return { rows: [{ n: '1043' }] };
-    if (sql.includes('UPDATE repartidores')) return { rows: v[0] === 'r1' ? [{ prefijo: 'CRE', contador_pedidos: 7 }] : [] };
-    return { rows: [] };
-  } };
-  assert.equal(await siguienteCodigo(db, 'r1'), 'CRE-0000007');
-  assert.equal(await siguienteCodigo(db, null), 'LOE-0001043');
-  await assert.rejects(siguienteCodigo(db, 'sin-prefijo'));
-  assert.match(consultas[0], /contador_pedidos = contador_pedidos \+ 1/);
 });
 
 test('Code 128 termina en barra y tiene el largo esperado', () => {
