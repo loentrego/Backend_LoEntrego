@@ -28,6 +28,8 @@ const DESDE = `
 const VIGENTE = `(p.estado IN ('por_recoger', 'en_camino') OR jornada_de(coalesce(p.cerrado_en, p.creado)) = jornada_de(now()))`;
 
 const unPedido = (id) => uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.id = $1`, [id]);
+// Para el repartidor: además, qué parte le toca (recoger, entregar o las dos)
+const unPedidoRep = (id, uid) => uno(`SELECT ${CAMPOS}, (p.repartidor_recoge_id = $2) AS me_toca_recoger, (p.repartidor_entrega_id = $2) AS me_toca_entregar ${DESDE} WHERE p.id = $1`, [id, uid]);
 
 // Datos del destinatario que escribe el comercio
 function revisarDestino(b) {
@@ -115,7 +117,7 @@ module.exports = [
       await c.query('UPDATE pedidos SET estado = $2 WHERE id = $1', [params[0], nuevo]);
       if (motivo) await c.query('INSERT INTO pedido_eventos (pedido_id, usuario_id, motivo, nota) VALUES ($1, $2, $3, $4)', [params[0], u.id, motivo, nota]);
     });
-    return unPedido(params[0]);
+    return unPedidoRep(params[0], u.id);
   }],
   // Novedad sin cerrar el pedido (un intento fallido, reprogramado…): queda en el historial y el pedido sigue en camino
   ['POST', /^\/api\/repartidor\/pedidos\/([0-9a-f-]{36})\/novedad$/, async ({ req, ip, params, cuerpo }) => {
@@ -126,7 +128,7 @@ module.exports = [
     if (!motivo) throw falla(422, 'Elige el motivo');
     if (motivo === 'otro' && !nota) throw falla(422, 'Explica el motivo', { campos: { nota: 'Cuéntanos qué pasó' } });
     await tx(u.id, ip, (c) => c.query('INSERT INTO pedido_eventos (pedido_id, usuario_id, motivo, nota) VALUES ($1, $2, $3, $4)', [params[0], u.id, motivo, nota]));
-    return unPedido(params[0]);
+    return unPedidoRep(params[0], u.id);
   }],
 
   // ================= ADMIN =================
