@@ -9,8 +9,8 @@ const pool = new Pool({
   max: 10,
   idleTimeoutMillis: 30000,
   application_name: 'loentrego-api',
+  options: '-c timezone=America/Bogota',   // hora de Colombia desde que abre la conexión (sin una consulta aparte)
 });
-pool.on('connect', (c) => c.query("SET TIME ZONE 'America/Bogota'"));
 
 const q = (sql, params) => pool.query(sql, params);
 const uno = async (sql, params) => (await pool.query(sql, params)).rows[0] || null;
