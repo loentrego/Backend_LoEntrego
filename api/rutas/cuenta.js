@@ -18,6 +18,9 @@ const publico = (u) => ({
 });
 
 module.exports = [
+  // GET /api/salud — para comprobar que la API y la base responden (no muestra datos)
+  ['GET', /^\/api\/salud$/, async () => { await uno('SELECT 1'); return { ok: true, hora: new Date().toISOString() }; }],
+
   // POST /api/login  { usuario, password, sitio: 'admin' | 'app' }
   ['POST', /^\/api\/login$/, async ({ cuerpo, ip, req }) => {
     const usuario = String(cuerpo.usuario || '').trim().toLowerCase();
