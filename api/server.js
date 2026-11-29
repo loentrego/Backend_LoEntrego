@@ -14,6 +14,7 @@ const RUTAS = [
   ...require('./rutas/registro'),
   ...require('./rutas/admin'),
   ...require('./rutas/sistema'),
+  ...require('./rutas/publico'),
 ];
 
 // Mensajes claros para los errores típicos de la base (reglas de los triggers y restricciones)
