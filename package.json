@@ -2,14 +2,15 @@
   "name": "backend-loentrego",
   "version": "0.1.0",
   "private": true,
-  "description": "Backend de LoEntrego: por ahora Nginx y el generador de guías.",
+  "description": "Backend de LoEntrego: API, Nginx y generador de guías.",
   "type": "commonjs",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "guia:ejemplo": "node guias/ejemplo.js",
-    "test": "node --test guias/*.test.js"
+    "test": "node --test guias/*.test.js",
+    "api": "node api/server.js"
   },
   "dependencies": {
     "@fontsource/inter": "^5.3.0",
