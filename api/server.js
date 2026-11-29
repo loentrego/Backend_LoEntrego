@@ -15,6 +15,7 @@ const RUTAS = [
   ...require('./rutas/admin'),
   ...require('./rutas/sistema'),
   ...require('./rutas/publico'),
+  ...require('./rutas/pedidos'),
 ];
 
 // Mensajes claros para los errores típicos de la base (reglas de los triggers y restricciones)
@@ -43,7 +44,8 @@ const servidor = http.createServer(async (req, res) => {
     const [, patron, fn] = coincide;
     const cuerpo = await leerCuerpo(req);
     const r = await fn({ req, res, url, cuerpo, ip: ipDe(req), params: url.pathname.match(patron).slice(1) });
-    if (r && r.estado) return responder(res, r.estado, r.cuerpo, r.cabeceras);
+    // { estado: <número>, cuerpo, cabeceras } = respuesta con código propio; cualquier otro objeto se envía tal cual
+    if (r && typeof r.estado === 'number' && 'cuerpo' in r) return responder(res, r.estado, r.cuerpo, r.cabeceras);
     return responder(res, 200, r ?? { ok: true });
   } catch (e) {
     const err = e instanceof ErrorApi ? e : deLaBase(e);

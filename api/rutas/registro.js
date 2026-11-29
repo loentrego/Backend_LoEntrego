@@ -8,6 +8,7 @@ const { uno, todos, tx } = require('../db');
 const sesion = require('../sesion');
 const { falla, re, texto, digitos } = require('../http');
 const { sugerirPrefijo } = require('../../guias/codigos');
+const geo = require('../geo');
 
 const BASE_APP = (process.env.BASE_APP || 'https://app.loentrego.com').replace(/\/$/, '');
 const urlDe = (rol, token) => `${BASE_APP}/registro/${rol}/?t=${token}`;
@@ -26,10 +27,11 @@ const enlacePorToken = (token) => uno(
     WHERE e.token_hash = $1 AND e.vence > now()`, [sesion.hash(String(token))]);
 
 // Revisa los datos comunes del formulario; devuelve { datos, campos } (campos = errores por campo)
-function revisarComunes(b, minClave) {
+function revisarComunes(b, minClave, esPersona = true) {
   const campos = {};
   const nombre = texto(b.nombre, 2, 80);
-  if (!nombre || nombre.split(' ').length < 2) campos.nombre = 'Escribe nombre y apellido';
+  if (!nombre) campos.nombre = esPersona ? 'Escribe nombre y apellido' : 'Escribe el nombre del comercio';
+  else if (esPersona && nombre.split(' ').length < 2) campos.nombre = 'Escribe nombre y apellido';
   const celular = digitos(b.celular);
   if (!re.celular.test(celular)) campos.celular = '10 dígitos y empieza por 3';
   const correo = String(b.correo || '').trim().toLowerCase();
@@ -118,13 +120,20 @@ module.exports = [
   ['POST', /^\/api\/registro\/([A-Za-z0-9_-]{20,64})$/, async ({ params, cuerpo, ip }) => {
     const e = await enlacePorToken(params[0]);
     if (!e) throw falla(410, 'Este enlace ya se usó o venció. Pide uno nuevo a LoEntrego.');
+    const { datos, campos } = revisarComunes(cuerpo, e.rol === 'admin' ? 10 : 8, e.rol !== 'comercio');
+    let rep = null, com = null;
     if (e.rol === 'comercio') {
-      // El comercio necesita ubicar su dirección (zona y repartidor que recoge): eso usa Google Geocoding.
-      throw falla(503, 'El registro de comercios se habilita cuando se configure la ubicación de direcciones (Google). Inténtalo más tarde.');
-    }
-    const { datos, campos } = revisarComunes(cuerpo, e.rol === 'admin' ? 10 : 8);
-    let rep = null;
-    if (e.rol === 'admin') {
+      // La dirección se ubica con Google: de ahí sale su zona (y el repartidor que le recoge). No se guardan coordenadas.
+      const tipo = ['comercio', 'ecommerce', 'sector_publico'].includes(cuerpo.tipo) ? cuerpo.tipo : null;
+      if (!tipo) campos.tipo = 'Elige el tipo de comercio';
+      const direccion = texto(cuerpo.direccion, 5, 120);
+      if (!direccion) campos.direccion = 'Escribe la dirección de recogida (5 a 120 caracteres)';
+      const municipio = texto(cuerpo.municipio, 2, 40);
+      const detalle = texto(cuerpo.detalle, 0, 200);
+      if (Object.keys(campos).length) throw falla(422, 'Revisa los campos marcados', { campos });
+      const zona = await geo.zonaDe(await geo.ubicar(direccion, municipio));
+      com = { tipo, direccion: municipio ? `${direccion}, ${municipio}`.slice(0, 120) : direccion, detalle: detalle || null, zona_id: zona.id };
+    } else if (e.rol === 'admin') {
       if (datos.password && !(/[A-Za-z]/.test(datos.password) && /\d/.test(datos.password))) campos.password = 'Mínimo 10 caracteres, con letras y números';
       if (!cuerpo.acepta_reserva) campos.reserva = 'Debes aceptar el compromiso de reserva';
     } else {
@@ -146,6 +155,10 @@ module.exports = [
         `INSERT INTO usuarios (rol, usuario, clave_hash, nombre, celular, correo, logistica_id)
          VALUES ($1, $2, crypt($3, gen_salt('bf', 12)), $4, $5, $6, $7) RETURNING id, usuario, rol`,
         [e.rol, datos.usuario, datos.password, datos.nombre, datos.celular, datos.correo, e.rol === 'admin' ? e.logistica_id : null])).rows[0];
+      if (com) {
+        await c.query('INSERT INTO comercios (id, admin_id, zona_id, tipo, direccion, detalle) VALUES ($1, $2, $3, $4, $5, $6)',
+          [u.id, e.creado_por, com.zona_id, com.tipo, com.direccion, com.detalle]);
+      }
       if (rep) {
         const usados = (await c.query('SELECT prefijo FROM repartidores WHERE prefijo IS NOT NULL')).rows.map((x) => x.prefijo);
         await c.query(
