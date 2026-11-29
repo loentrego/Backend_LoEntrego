@@ -37,7 +37,8 @@ module.exports = [
     const ok = !!u && u.estado !== 'retirado';
     await q('INSERT INTO intentos_ingreso (usuario, exitoso, ip) VALUES ($1, $2, $3)', [usuario, ok, ip]);
     if (!ok) throw falla(401, 'Usuario o contraseña incorrectos');
-    const destino = DESTINO[u.rol];
+    // Quien tiene acceso de sistema (el técnico) entra directo al panel de sistema; los demás, al de su rol
+    const destino = u.acceso_sistema ? DESTINO.sistema : DESTINO[u.rol];
     const sitio = cuerpo.sitio === 'app' ? 'app' : 'admin';
     if (destino.sitio !== sitio) {
       throw falla(403, sitio === 'admin' ? 'Esta cuenta entra por la app: app.loentrego.com' : 'Esta cuenta entra por el panel: admin.loentrego.com');
