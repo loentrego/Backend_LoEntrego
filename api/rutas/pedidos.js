@@ -1,8 +1,9 @@
 // LoEntrego · API — pedidos
-//  Comercio:   cotiza y crea pedidos (la dirección se ubica con Google; tarifa y repartidores los pone el sistema),
+//  Comercio:   cotiza y crea pedidos (la dirección se ubica con Google; tarifa, localidad y UPZ los pone el sistema),
 //              ve los suyos y cancela los que aún no se han recogido.
 //  Repartidor: ve lo que tiene que recoger y entregar, lo pone en camino, lo entrega o reporta una novedad.
-//  Admin:      ve todos los pedidos, los reasigna y los libera (soporte).
+//  Admin:      reparte el día (despacho por localidad o UPZ: quién recoge y quién entrega), ve todos los pedidos
+//              y los libera (soporte). Un pedido entra sin repartidores hasta que el admin lo asigna.
 //  Las reglas de fondo (orden de estados, qué se puede editar, comercio activo) las impone la base.
 'use strict';
 const { uno, todos, tx } = require('../db');
@@ -11,11 +12,12 @@ const { falla, re, texto, digitos } = require('../http');
 const geo = require('../geo');
 
 const MOTIVOS = ['no_contesta', 'ausente', 'direccion_errada', 'rechazado', 'reprogramado', 'no_se_pudo_recoger', 'otro'];
-
 // Lo que ven las pantallas de un pedido (sin coordenadas: no existen)
 const CAMPOS = `
   p.id, p.codigo, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
-  p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.fuera_de_zona, p.creado, p.en_camino_en, p.cerrado_en,
+  p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en,
+  p.localidad_id, tl.nombre AS localidad, p.upz_id, tu.nombre AS upz,
+  c.localidad_id AS comercio_localidad_id, c.upz_id AS comercio_upz_id,
   p.comercio_id, uc.nombre AS comercio, c.direccion AS comercio_direccion, c.detalle AS comercio_detalle, uc.celular AS comercio_celular,
   p.repartidor_recoge_id, ur.nombre AS repartidor_recoge, p.repartidor_entrega_id, ue.nombre AS repartidor_entrega, ue.celular AS repartidor_entrega_celular,
   (SELECT json_build_object('motivo', ev.motivo, 'nota', ev.nota, 'ocurrido', ev.ocurrido)
@@ -23,9 +25,17 @@ const CAMPOS = `
   (SELECT count(*)::int FROM pedido_eventos ev WHERE ev.pedido_id = p.id) AS novedades`;
 const DESDE = `
   FROM pedidos p JOIN comercios c ON c.id = p.comercio_id JOIN usuarios uc ON uc.id = c.id
-  JOIN usuarios ur ON ur.id = p.repartidor_recoge_id JOIN usuarios ue ON ue.id = p.repartidor_entrega_id`;
+  LEFT JOIN usuarios ur ON ur.id = p.repartidor_recoge_id LEFT JOIN usuarios ue ON ue.id = p.repartidor_entrega_id
+  LEFT JOIN territorios tl ON tl.id = p.localidad_id LEFT JOIN territorios tu ON tu.id = p.upz_id`;
 // Lo vigente: lo abierto, más lo cerrado en la jornada actual (2:00 a. m. a 2:00 a. m.)
 const VIGENTE = `(p.estado IN ('por_recoger', 'en_camino') OR jornada_de(coalesce(p.cerrado_en, p.creado)) = jornada_de(now()))`;
+
+// Despacho: modo (recogida | entrega) y la columna del territorio que toca (del comercio o del destino)
+function despachoDe(url) {
+  const modo = url.searchParams.get('modo') === 'recogida' ? 'recogida' : 'entrega';
+  const capa = url.searchParams.get('capa') === 'upz' ? 'upz' : 'localidad';
+  return { modo, capa, col: `${modo === 'recogida' ? 'c' : 'p'}.${capa === 'upz' ? 'upz_id' : 'localidad_id'}` };
+}
 
 const unPedido = (id) => uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.id = $1`, [id]);
 // Para el repartidor: además, qué parte le toca (recoger, entregar o las dos)
@@ -44,12 +54,12 @@ function revisarDestino(b) {
   return { d: { nombre, tel, direccion, municipio, notas: notas || null, cobro }, campos };
 }
 
-// Dirección → repartidor que entrega, zona y tarifa (la más alta entre el área del comercio y la del destino)
+// Dirección → tarifa (la más alta entre el área del comercio y la del destino) y localidad/UPZ del destino
 async function cotizar(comercioId, direccion, municipio) {
   const punto = await geo.ubicar(direccion, municipio);
-  const zona = await geo.zonaDe(punto);
+  const lugar = await geo.ubicarEnArea(punto);
   const t = await uno('SELECT tarifa_envio($1, $2, $3)::float AS tarifa', [comercioId, punto.lat, punto.lon]);
-  return { zona, tarifa: t.tarifa, formateada: punto.formateada };
+  return { lugar, tarifa: t.tarifa, formateada: punto.formateada };
 }
 
 module.exports = [
@@ -59,7 +69,7 @@ module.exports = [
     const direccion = texto(cuerpo.direccion, 5, 120);
     if (!direccion) throw falla(422, 'Escribe la dirección', { campos: { direccion: 'Escribe la dirección de entrega' } });
     const c = await cotizar(u.id, direccion, texto(cuerpo.municipio, 0, 40));
-    return { tarifa: c.tarifa, zona: c.zona.nombre, fuera_de_zona: !c.zona.dentro, direccion_encontrada: c.formateada };
+    return { tarifa: c.tarifa, area: c.lugar.area.nombre, direccion_encontrada: c.formateada };
   }],
   ['GET', /^\/api\/comercio\/pedidos$/, async ({ req }) => {
     const u = await sesion.exigir(req, 'comercio');
@@ -69,15 +79,13 @@ module.exports = [
     const u = await sesion.exigir(req, 'comercio');
     const { d, campos } = revisarDestino(cuerpo);
     if (Object.keys(campos).length) throw falla(422, 'Revisa los campos marcados', { campos });
-    const recoge = await uno('SELECT z.repartidor_id FROM comercios c JOIN zonas z ON z.id = c.zona_id WHERE c.id = $1', [u.id]);
-    if (!recoge) throw falla(409, 'Tu comercio no tiene zona asignada. Escríbenos.');
     const c = await cotizar(u.id, d.direccion, d.municipio);
+    // Entra sin repartidores: el admin reparte el día por localidad o UPZ
     const r = await tx(u.id, ip, (cx) => cx.query(
-      `INSERT INTO pedidos (comercio_id, repartidor_recoge_id, repartidor_entrega_id, destinatario_nombre, destinatario_telefono,
-                            direccion, notas, cobro, tarifa, fuera_de_zona)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-      [u.id, recoge.repartidor_id, c.zona.repartidor_id, d.nombre, d.tel,
-        (d.municipio ? `${d.direccion}, ${d.municipio}` : d.direccion).slice(0, 120), d.notas, d.cobro, c.tarifa, !c.zona.dentro]));
+      `INSERT INTO pedidos (comercio_id, destinatario_nombre, destinatario_telefono, direccion, notas, cobro, tarifa, localidad_id, upz_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+      [u.id, d.nombre, d.tel, (d.municipio ? `${d.direccion}, ${d.municipio}` : d.direccion).slice(0, 120), d.notas, d.cobro,
+        c.tarifa, c.lugar.localidad_id, c.lugar.upz_id]));
     return { estado: 201, cuerpo: await unPedido(r.rows[0].id) };
   }],
   // Cancelar: solo mientras está por recoger (la base no deja otro paso)
@@ -139,9 +147,8 @@ module.exports = [
   // Soporte: cambiar quién recoge o quién entrega (mientras el pedido siga abierto)
   ['PATCH', /^\/api\/admin\/pedidos\/([0-9a-f-]{36})$/, async ({ req, ip, params, cuerpo }) => {
     const u = await sesion.exigir(req, 'admin');
-    const cambios = {};
-    if (cuerpo.repartidor_recoge_id) cambios.repartidor_recoge_id = String(cuerpo.repartidor_recoge_id);
-    if (cuerpo.repartidor_entrega_id) cambios.repartidor_entrega_id = String(cuerpo.repartidor_entrega_id);
+    const cambios = {};   // '' o null = sin asignar
+    for (const k of ['repartidor_recoge_id', 'repartidor_entrega_id']) if (k in cuerpo) cambios[k] = cuerpo[k] ? String(cuerpo[k]) : null;
     const cols = Object.keys(cambios);
     if (!cols.length) throw falla(422, 'Nada que cambiar');
     const r = await tx(u.id, ip, (c) => c.query(
@@ -164,5 +171,57 @@ module.exports = [
       if (motivo) await c.query('INSERT INTO pedido_eventos (pedido_id, usuario_id, motivo, nota) VALUES ($1, $2, $3, $4)', [params[0], u.id, motivo, nota]);
     });
     return unPedido(params[0]);
+  }],
+
+  // ================= DESPACHO DEL DÍA (admin) =================
+  //  modo recogida: los pedidos por recoger, agrupados donde está el comercio. modo entrega: los pedidos
+  //  abiertos, agrupados donde está el destino. capa: localidad o upz. periodo: para el calor del mapa.
+  ['GET', /^\/api\/admin\/despacho$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const { modo, col } = despachoDe(url);
+    const desde = { dia: "jornada_de(p.creado) = jornada_de(now())", semana: "p.creado > now() - interval '7 days'", mes: "p.creado > now() - interval '1 month'",
+      semestre: "p.creado > now() - interval '6 months'", ano: "p.creado > now() - interval '1 year'", historico: 'true' }[url.searchParams.get('periodo')] || "jornada_de(p.creado) = jornada_de(now())";
+    const abierto = modo === 'recogida' ? "p.estado = 'por_recoger'" : "p.estado IN ('por_recoger', 'en_camino')";
+    const asignado = modo === 'recogida' ? 'p.repartidor_recoge_id' : 'p.repartidor_entrega_id';
+    return { modo, conteos: await todos(
+      `SELECT ${col} AS territorio_id, count(*) FILTER (WHERE ${desde})::int AS total,
+              count(*) FILTER (WHERE ${abierto})::int AS abiertos,
+              count(*) FILTER (WHERE ${abierto} AND ${asignado} IS NULL)::int AS sin_asignar
+         FROM pedidos p JOIN comercios c ON c.id = p.comercio_id
+        WHERE ${col} IS NOT NULL AND (${desde} OR ${abierto})
+        GROUP BY 1`) };
+  }],
+  // Los pedidos abiertos de un territorio (o los que no tienen territorio, con territorio=ninguno)
+  ['GET', /^\/api\/admin\/despacho\/pedidos$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const { modo, col } = despachoDe(url);
+    const t = url.searchParams.get('territorio');
+    const abierto = modo === 'recogida' ? "p.estado = 'por_recoger'" : "p.estado IN ('por_recoger', 'en_camino')";
+    return { pedidos: await todos(
+      `SELECT ${CAMPOS} ${DESDE} WHERE ${abierto} AND ${t === 'ninguno' ? `${col} IS NULL` : `${col} = $1`}
+        ORDER BY ${modo === 'recogida' ? 'c.direccion' : 'p.direccion'}, p.creado`, t === 'ninguno' ? [] : [String(t || '')]) };
+  }],
+  // Asignar quién recoge o quién entrega, varios pedidos a la vez (null = quitar la asignación)
+  ['POST', /^\/api\/admin\/despacho\/asignar$/, async ({ req, ip, cuerpo }) => {
+    const u = await sesion.exigir(req, 'admin');
+    const modo = cuerpo.modo === 'recogida' ? 'recogida' : cuerpo.modo === 'entrega' ? 'entrega' : null;
+    const lista = Array.isArray(cuerpo.asignaciones) ? cuerpo.asignaciones : null;
+    if (!modo || !lista || !lista.length || lista.length > 2000) throw falla(422, 'Asignaciones no válidas');
+    const colRep = modo === 'recogida' ? 'repartidor_recoge_id' : 'repartidor_entrega_id';
+    const abierto = modo === 'recogida' ? "estado = 'por_recoger'" : "estado IN ('por_recoger', 'en_camino')";
+    const reps = [...new Set(lista.map((a) => a.repartidor_id).filter(Boolean))];
+    if (reps.length) {
+      const ok = await todos(`SELECT u.id FROM usuarios u JOIN repartidores r ON r.usuario_id = u.id WHERE u.id = ANY($1::uuid[]) AND u.estado = 'activo'`, [reps]);
+      if (ok.length !== reps.length) throw falla(422, 'Algún repartidor no existe o no está activo');
+    }
+    const n = await tx(u.id, ip, async (c) => {
+      let hechos = 0;
+      for (const a of lista) {
+        const r = await c.query(`UPDATE pedidos SET ${colRep} = $2 WHERE id = $1 AND ${abierto} AND ${colRep} IS DISTINCT FROM $2`, [String(a.pedido_id), a.repartidor_id || null]);
+        hechos += r.rowCount;
+      }
+      return hechos;
+    });
+    return { ok: true, asignados: n };
   }],
 ];

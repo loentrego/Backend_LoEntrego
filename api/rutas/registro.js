@@ -123,7 +123,7 @@ module.exports = [
     const { datos, campos } = revisarComunes(cuerpo, e.rol === 'admin' ? 10 : 8, e.rol !== 'comercio');
     let rep = null, com = null;
     if (e.rol === 'comercio') {
-      // La dirección se ubica con Google: de ahí sale su zona (y el repartidor que le recoge). No se guardan coordenadas.
+      // La dirección se ubica con Google: de ahí salen su área (tarifa de origen) y su localidad y UPZ (despacho). No se guardan coordenadas.
       const tipo = ['comercio', 'ecommerce', 'sector_publico'].includes(cuerpo.tipo) ? cuerpo.tipo : null;
       if (!tipo) campos.tipo = 'Elige el tipo de comercio';
       const direccion = texto(cuerpo.direccion, 5, 120);
@@ -131,8 +131,9 @@ module.exports = [
       const municipio = texto(cuerpo.municipio, 2, 40);
       const detalle = texto(cuerpo.detalle, 0, 200);
       if (Object.keys(campos).length) throw falla(422, 'Revisa los campos marcados', { campos });
-      const zona = await geo.zonaDe(await geo.ubicar(direccion, municipio));
-      com = { tipo, direccion: municipio ? `${direccion}, ${municipio}`.slice(0, 120) : direccion, detalle: detalle || null, zona_id: zona.id };
+      const lugar = await geo.ubicarEnArea(await geo.ubicar(direccion, municipio));
+      com = { tipo, direccion: municipio ? `${direccion}, ${municipio}`.slice(0, 120) : direccion, detalle: detalle || null,
+        area_id: lugar.area.id, localidad_id: lugar.localidad_id, upz_id: lugar.upz_id };
     } else if (e.rol === 'admin') {
       if (datos.password && !(/[A-Za-z]/.test(datos.password) && /\d/.test(datos.password))) campos.password = 'Mínimo 10 caracteres, con letras y números';
       if (!cuerpo.acepta_reserva) campos.reserva = 'Debes aceptar el compromiso de reserva';
@@ -156,8 +157,8 @@ module.exports = [
          VALUES ($1, $2, crypt($3, gen_salt('bf', 12)), $4, $5, $6, $7) RETURNING id, usuario, rol`,
         [e.rol, datos.usuario, datos.password, datos.nombre, datos.celular, datos.correo, e.rol === 'admin' ? e.logistica_id : null])).rows[0];
       if (com) {
-        await c.query('INSERT INTO comercios (id, admin_id, zona_id, tipo, direccion, detalle) VALUES ($1, $2, $3, $4, $5, $6)',
-          [u.id, e.creado_por, com.zona_id, com.tipo, com.direccion, com.detalle]);
+        await c.query('INSERT INTO comercios (id, admin_id, area_id, localidad_id, upz_id, tipo, direccion, detalle) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+          [u.id, e.creado_por, com.area_id, com.localidad_id, com.upz_id, com.tipo, com.direccion, com.detalle]);
       }
       if (rep) {
         const usados = (await c.query('SELECT prefijo FROM repartidores WHERE prefijo IS NOT NULL')).rows.map((x) => x.prefijo);

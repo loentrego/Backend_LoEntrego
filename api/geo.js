@@ -1,6 +1,6 @@
-// LoEntrego · API — ubicar una dirección con Google Geocoding y saber a qué zona pertenece
+// LoEntrego · API — ubicar una dirección con Google Geocoding y saber en qué área, localidad y UPZ cae
 //  · La llave vive solo en el servidor (/srv/loentrego/.env → GOOGLE_GEOCODING_KEY), restringida a la IP del VPS.
-//  · Las coordenadas se usan en el momento para buscar la zona y no se guardan en ninguna parte.
+//  · Las coordenadas se usan en el momento para saber el área y la localidad/UPZ, y no se guardan en ninguna parte.
 //  · GEOCODING_URL permite apuntar a un simulador en las pruebas (nunca en producción).
 'use strict';
 const { uno } = require('./db');
@@ -37,17 +37,13 @@ async function ubicar(direccion, municipio, campo = 'direccion') {
   return { lat: r0.geometry.location.lat, lon: r0.geometry.location.lng, formateada: r0.formatted_address };
 }
 
-// Punto → zona activa (o la más cercana dentro del área) con su repartidor y la tarifa del área.
-// Fuera de las áreas activas → error 422 "fuera de cobertura".
-async function zonaDe(punto, campo = 'direccion') {
-  const z = await uno('SELECT * FROM zona_para_punto($1, $2)', [punto.lat, punto.lon]);
-  if (!z) {
-    // ¿Cae en un área activa que todavía no tiene zonas de reparto? Es otro mensaje (el admin debe crear la zona)
-    const area = await uno('SELECT nombre FROM areas WHERE activa AND ST_Covers(contorno, ST_SetSRID(ST_MakePoint($2, $1), 4326)) LIMIT 1', [punto.lat, punto.lon]);
-    if (area) throw falla(422, 'Sin zona de reparto', { campos: { [campo]: `En ${area.nombre} todavía no hay una zona de reparto con repartidor. Escríbenos y la activamos.` } });
-    throw falla(422, 'Fuera de cobertura', { campos: { [campo]: 'Esa dirección está fuera de nuestra zona de cobertura.' } });
-  }
-  return z;   // { id, nombre, dentro, repartidor_id, tarifa }
+// Punto → área activa (con su tarifa) y la localidad y UPZ donde cae. Fuera de las áreas activas → error 422.
+// Solo se guarda el nombre del territorio, nunca el punto.
+async function ubicarEnArea(punto, campo = 'direccion') {
+  const area = await uno('SELECT * FROM area_para_punto($1, $2)', [punto.lat, punto.lon]);
+  if (!area) throw falla(422, 'Fuera de cobertura', { campos: { [campo]: 'Esa dirección está fuera de nuestra zona de cobertura.' } });
+  const t = await uno('SELECT * FROM territorio_para_punto($1, $2)', [punto.lat, punto.lon]);
+  return { area, localidad_id: t ? t.localidad_id : null, upz_id: t ? t.upz_id : null };
 }
 
-module.exports = { ubicar, zonaDe };
+module.exports = { ubicar, ubicarEnArea };
