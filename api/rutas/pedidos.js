@@ -1,7 +1,10 @@
 // LoEntrego · API — pedidos
-//  Comercio:   cotiza y crea pedidos (la dirección se ubica con Google; tarifa, localidad y UPZ los pone el sistema),
-//              ve los suyos y cancela los que aún no se han recogido.
-//  Repartidor: ve lo que tiene que recoger y entregar, lo pone en camino, lo entrega o reporta una novedad.
+//  Cadena de custodia (cada paso lo confirma quien recibe, escaneando el código del repartidor):
+//    comercio → recogido · bodega → en_bodega · bodega → en_reparto · repartidor → entregado o devolucion
+//    (novedad: suma un reintento) · bodega recibe las devoluciones → en_bodega (vuelven a enrutarse).
+//  Comercio:   cotiza y crea pedidos, ve los suyos, cancela los que no se han recogido y entrega al repartidor.
+//  Repartidor: ve su código y sus pedidos por fase; entrega o reporta la novedad (y la deshace si aparece el cliente).
+//  Bodega:     un admin escanea al repartidor y con un toque recibe, entrega o recibe devoluciones.
 //  Admin:      reparte el día (despacho por localidad o UPZ: quién recoge y quién entrega), ve todos los pedidos
 //              y los libera (soporte). Un pedido entra sin repartidores hasta que el admin lo asigna.
 //  Las reglas de fondo (orden de estados, qué se puede editar, comercio activo) las impone la base.
@@ -10,12 +13,13 @@ const { uno, todos, tx } = require('../db');
 const sesion = require('../sesion');
 const { falla, re, texto, digitos } = require('../http');
 const geo = require('../geo');
+const carnet = require('../carnet');
 
 const MOTIVOS = ['no_contesta', 'ausente', 'direccion_errada', 'rechazado', 'reprogramado', 'no_se_pudo_recoger', 'otro'];
 // Lo que ven las pantallas de un pedido (sin coordenadas: no existen)
 const CAMPOS = `
   p.id, p.codigo, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
-  p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en,
+  p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en, p.recogido_en, p.en_bodega_en, p.reintentos,
   p.localidad_id, tl.nombre AS localidad, p.upz_id, tu.nombre AS upz,
   c.localidad_id AS comercio_localidad_id, c.upz_id AS comercio_upz_id,
   p.comercio_id, uc.nombre AS comercio, c.direccion AS comercio_direccion, c.detalle AS comercio_detalle, uc.celular AS comercio_celular,
@@ -28,7 +32,13 @@ const DESDE = `
   LEFT JOIN usuarios ur ON ur.id = p.repartidor_recoge_id LEFT JOIN usuarios ue ON ue.id = p.repartidor_entrega_id
   LEFT JOIN territorios tl ON tl.id = p.localidad_id LEFT JOIN territorios tu ON tu.id = p.upz_id`;
 // Lo vigente: lo abierto, más lo cerrado en la jornada actual (2:00 a. m. a 2:00 a. m.)
-const VIGENTE = `(p.estado IN ('por_recoger', 'en_camino') OR jornada_de(coalesce(p.cerrado_en, p.creado)) = jornada_de(now()))`;
+const ABIERTOS = "('por_recoger', 'recogido', 'en_bodega', 'en_reparto', 'devolucion')";
+const VIGENTE = `(p.estado IN ${ABIERTOS} OR jornada_de(coalesce(p.cerrado_en, p.creado)) = jornada_de(now()))`;
+// Despacho: qué está abierto para asignar en cada modo. Entrega: lo que aún no sale a reparto (la bolsa de bodega).
+const ABIERTO_RECOGIDA = "estado = 'por_recoger'";
+const ABIERTO_ENTREGA = "estado IN ('por_recoger', 'recogido', 'en_bodega')";
+// Guía: 10 dígitos, el último de verificación (Luhn). Un número mal digitado no abre otro pedido.
+const guiaValida = (g) => /^[0-9]{10}$/.test(g) && [...g.slice(0, 9)].reverse().reduce((s, c, i) => { let d = Number(c); if (i % 2 === 0) { d *= 2; if (d > 9) d -= 9; } return s + d; }, 0) % 10 === (10 - Number(g[9])) % 10;
 
 // Despacho: modo (recogida | entrega) y la columna del territorio que toca (del comercio o del destino)
 function despachoDe(url) {
@@ -102,26 +112,50 @@ module.exports = [
     return unPedido(params[0]);
   }],
 
+  // Entregar al repartidor: el comercio escanea su código (o digita cédula + código) y con un toque quedan recogidos
+  ['GET', /^\/api\/comercio\/repartidor$/, async ({ req, url }) => {
+    const u = await sesion.exigir(req, 'comercio');
+    const r = await carnet.verificar(url.searchParams.get('codigo'));
+    const pedidos = await todos(`SELECT p.id, p.codigo, p.destinatario_nombre, p.direccion FROM pedidos p
+      WHERE p.comercio_id = $1 AND p.repartidor_recoge_id = $2 AND p.estado = 'por_recoger' ORDER BY p.creado`, [u.id, r.id]);
+    return { repartidor: { nombre: r.nombre }, pedidos };
+  }],
+  ['POST', /^\/api\/comercio\/entregar$/, async ({ req, ip, cuerpo }) => {
+    const u = await sesion.exigir(req, 'comercio');
+    const r = await carnet.verificar(cuerpo.codigo);
+    const n = await tx(u.id, ip, async (c) => (await c.query(
+      `UPDATE pedidos SET estado = 'recogido' WHERE comercio_id = $1 AND repartidor_recoge_id = $2 AND estado = 'por_recoger'`, [u.id, r.id])).rowCount);
+    if (!n) throw falla(409, `${r.nombre} no tiene pedidos tuyos por recoger`);
+    return { ok: true, entregados: n, repartidor: { nombre: r.nombre } };
+  }],
+
   // ================= REPARTIDOR =================
+  // Su código: la app lo calcula sola cada 30 s con este secreto (solo se le entrega a él)
+  ['GET', /^\/api\/repartidor\/carnet$/, async ({ req }) => {
+    const u = await sesion.exigir(req, 'repartidor');
+    const r = await uno('SELECT documento, encode(carnet_secreto, \'hex\') AS secreto FROM repartidores WHERE usuario_id = $1', [u.id]);
+    return { nombre: u.nombre, documento: r.documento, secreto: r.secreto, paso: carnet.PASO, digitos: carnet.DIGITOS };
+  }],
   ['GET', /^\/api\/repartidor\/pedidos$/, async ({ req }) => {
     const u = await sesion.exigir(req, 'repartidor');
     return { pedidos: await todos(
       `SELECT ${CAMPOS}, (p.repartidor_recoge_id = $1) AS me_toca_recoger, (p.repartidor_entrega_id = $1) AS me_toca_entregar
          ${DESDE}
         WHERE (p.repartidor_recoge_id = $1 OR p.repartidor_entrega_id = $1) AND ${VIGENTE}
-        ORDER BY p.estado = 'por_recoger' DESC, p.creado`, [u.id]) };
+        ORDER BY array_position(ARRAY['en_reparto', 'devolucion', 'por_recoger', 'recogido', 'en_bodega', 'entregado', 'no_entregado', 'cancelado']::estado_pedido[], p.estado), p.creado`, [u.id]) };
   }],
-  // Cambiar estado: el que recoge lo pone en camino; el que entrega lo cierra (entregado / no entregado con motivo)
+  // En reparto: entregado, o novedad (pasa a devolución y suma un reintento; vuelve a bodega).
+  // Si el cliente aparece después, desde devolución se puede entregar (se descuenta el reintento).
   ['POST', /^\/api\/repartidor\/pedidos\/([0-9a-f-]{36})\/estado$/, async ({ req, ip, params, cuerpo }) => {
     const u = await sesion.exigir(req, 'repartidor');
-    const p = await uno('SELECT codigo, estado, repartidor_recoge_id, repartidor_entrega_id FROM pedidos WHERE id = $1', [params[0]]);
-    if (!p || (p.repartidor_recoge_id !== u.id && p.repartidor_entrega_id !== u.id)) throw falla(404, 'No tienes ese pedido');
-    const nuevo = cuerpo.estado;
-    if (nuevo === 'en_camino' && p.repartidor_recoge_id !== u.id) throw falla(403, 'Este pedido lo recoge otro repartidor');
-    if (['entregado', 'no_entregado'].includes(nuevo) && p.repartidor_entrega_id !== u.id) throw falla(403, 'Este pedido lo entrega otro repartidor');
-    if (!['en_camino', 'entregado', 'no_entregado'].includes(nuevo)) throw falla(422, 'Estado no válido');
+    const p = await uno('SELECT codigo, estado, repartidor_entrega_id FROM pedidos WHERE id = $1', [params[0]]);
+    if (!p || p.repartidor_entrega_id !== u.id) throw falla(404, 'No tienes ese pedido para entregar');
+    const nuevo = cuerpo.estado === 'no_entregado' ? 'devolucion' : cuerpo.estado;   // la app vieja decía no_entregado
+    if (!['entregado', 'devolucion'].includes(nuevo)) throw falla(422, 'Estado no válido');
+    if (nuevo === 'entregado' && !['en_reparto', 'devolucion'].includes(p.estado)) throw falla(409, 'Ese pedido no está en reparto');
+    if (nuevo === 'devolucion' && p.estado !== 'en_reparto') throw falla(409, 'Ese pedido no está en reparto');
     let motivo = null, nota = null;
-    if (nuevo === 'no_entregado') {
+    if (nuevo === 'devolucion') {
       motivo = MOTIVOS.includes(cuerpo.motivo) ? cuerpo.motivo : null;
       nota = texto(cuerpo.nota, 0, 300) || null;
       if (!motivo) throw falla(422, 'Elige el motivo', { campos: { motivo: 'Elige por qué no se entregó' } });
@@ -145,6 +179,33 @@ module.exports = [
     return unPedidoRep(params[0], u.id);
   }],
 
+  // ================= BODEGA (admin) =================
+  //  Escanea al repartidor (o escribe su cédula si el celular no prende) y ve qué hay que hacer con él:
+  //  recibir lo que recogió, entregarle lo que va a repartir o recibir sus devoluciones. Cada uno, un toque.
+  ['GET', /^\/api\/bodega\/repartidor$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const r = await carnet.verificar(url.searchParams.get('codigo'), { soloCedula: true });
+    const n = await uno(`SELECT
+        count(*) FILTER (WHERE estado = 'recogido' AND repartidor_recoge_id = $1)::int AS recibir,
+        count(*) FILTER (WHERE estado = 'en_bodega' AND repartidor_entrega_id = $1)::int AS entregar,
+        count(*) FILTER (WHERE estado = 'devolucion' AND repartidor_entrega_id = $1)::int AS devoluciones,
+        count(*) FILTER (WHERE estado IN ('por_recoger', 'recogido') AND repartidor_entrega_id = $1)::int AS por_llegar
+      FROM pedidos WHERE $1 IN (repartidor_recoge_id, repartidor_entrega_id)`, [r.id]);
+    return { repartidor: { id: r.id, nombre: r.nombre, documento: r.documento }, ...n };
+  }],
+  ['POST', /^\/api\/bodega\/(recibir|entregar|devoluciones)$/, async ({ req, ip, params, cuerpo }) => {
+    const u = await sesion.exigir(req, 'admin');
+    const r = await carnet.verificar(cuerpo.codigo, { soloCedula: true });
+    const q = {
+      recibir: `UPDATE pedidos SET estado = 'en_bodega' WHERE estado = 'recogido' AND repartidor_recoge_id = $1`,
+      entregar: `UPDATE pedidos SET estado = 'en_reparto' WHERE estado = 'en_bodega' AND repartidor_entrega_id = $1`,
+      devoluciones: `UPDATE pedidos SET estado = 'en_bodega' WHERE estado = 'devolucion' AND repartidor_entrega_id = $1`,
+    }[params[0]];
+    const n = await tx(u.id, ip, async (c) => (await c.query(q, [r.id])).rowCount);
+    if (!n) throw falla(409, 'No hay pedidos para eso con este repartidor');
+    return { ok: true, n, repartidor: { nombre: r.nombre } };
+  }],
+
   // ================= ADMIN =================
   ['GET', /^\/api\/admin\/pedidos$/, async ({ req }) => {
     await sesion.exigir(req, 'admin');
@@ -161,11 +222,15 @@ module.exports = [
         (SELECT count(*)::int FROM pedido_eventos ev WHERE ev.usuario_id = r.usuario_id AND ${enPeriodo('ev.ocurrido', per)}) AS novedades,
         (SELECT round(avg(extract(epoch FROM p.cerrado_en - p.en_camino_en) / 60))::int FROM pedidos p
            WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado = 'entregado' AND p.en_camino_en IS NOT NULL AND ${enPeriodo('p.cerrado_en', per)}) AS min_entrega,
-        (SELECT round(avg(extract(epoch FROM p.en_camino_en - p.creado) / 60))::int FROM pedidos p
-           WHERE p.repartidor_recoge_id = r.usuario_id AND p.en_camino_en IS NOT NULL AND ${enPeriodo('p.en_camino_en', per)}) AS min_recogida,
+        -- tiempo de recogida: desde que el admin le asigna la recogida hasta que el comercio se lo entrega
+        (SELECT round(avg(extract(epoch FROM p.recogido_en - coalesce(p.recoge_asignado_en, p.creado)) / 60))::int FROM pedidos p
+           WHERE p.repartidor_recoge_id = r.usuario_id AND p.recogido_en IS NOT NULL AND ${enPeriodo('p.recogido_en', per)}) AS min_recogida,
         -- efectividad a la primera: de lo que cerró, cuánto entregó sin ninguna novedad
-        (SELECT round(100.0 * count(*) FILTER (WHERE p.estado = 'entregado' AND NOT EXISTS (SELECT 1 FROM pedido_eventos ev WHERE ev.pedido_id = p.id)) / nullif(count(*), 0))::int
-           FROM pedidos p WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado IN ('entregado', 'no_entregado') AND ${enPeriodo('p.cerrado_en', per)}) AS primera_pct
+        -- efectividad a la primera: de sus intentos (entregas + novedades que reportó), cuántos fueron entrega limpia
+        (SELECT round(100.0 * (SELECT count(*) FROM pedidos p WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado = 'entregado' AND p.reintentos = 0
+                                  AND NOT EXISTS (SELECT 1 FROM pedido_eventos ev WHERE ev.pedido_id = p.id) AND ${enPeriodo('p.cerrado_en', per)})
+           / nullif((SELECT count(*) FROM pedidos p WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado = 'entregado' AND ${enPeriodo('p.cerrado_en', per)})
+                  + (SELECT count(*) FROM pedido_eventos ev WHERE ev.usuario_id = r.usuario_id AND ${enPeriodo('ev.ocurrido', per)}), 0))::int) AS primera_pct
       FROM repartidores r`);
     const dias = PERIODOS[per];
     const comercios = await todos(`
@@ -177,7 +242,8 @@ module.exports = [
         round(count(p.id)::numeric / greatest(1, ${dias ? `least(${dias}, ` : '('}(jornada_de(now()) - jornada_de(u.creado)) + 1)), 1)::float AS pedidos_dia,
         (SELECT count(*)::int FROM pedido_eventos ev JOIN pedidos q ON q.id = ev.pedido_id WHERE q.comercio_id = c.id AND ${enPeriodo('ev.ocurrido', per)}) AS novedades,
         -- % de sus pedidos cerrados que no se entregaron a la primera (no entregado o con alguna novedad)
-        round(100.0 * count(p.id) FILTER (WHERE p.estado = 'no_entregado' OR (p.estado = 'entregado' AND EXISTS (SELECT 1 FROM pedido_eventos ev WHERE ev.pedido_id = p.id))) / nullif(count(p.id) FILTER (WHERE p.estado IN ('entregado', 'no_entregado')), 0))::int AS no_primera_pct,
+        round(100.0 * count(p.id) FILTER (WHERE p.reintentos > 0 OR p.estado IN ('devolucion', 'no_entregado') OR EXISTS (SELECT 1 FROM pedido_eventos ev WHERE ev.pedido_id = p.id))
+              / nullif(count(p.id) FILTER (WHERE p.estado IN ('entregado', 'devolucion', 'no_entregado') OR p.reintentos > 0), 0))::int AS no_primera_pct,
         -- hora en que más pedidos registra (hora de Bogotá)
         (SELECT extract(hour FROM q.creado AT TIME ZONE 'America/Bogota')::int FROM pedidos q
            WHERE q.comercio_id = c.id AND q.estado <> 'cancelado' AND ${enPeriodo('q.creado', per)} GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1) AS hora_pico
@@ -202,10 +268,10 @@ module.exports = [
   // Pasar pedidos: los pedidos abiertos de un repartidor creados en una fecha (o un pedido por su guía)
   ['GET', /^\/api\/admin\/pedidos\/buscar$/, async ({ req, url }) => {
     await sesion.exigir(req, 'admin');
-    const codigo = String(url.searchParams.get('codigo') || '').trim().toUpperCase();
-    if (!/^[A-Z]{3}-[0-9]{1,7}$/.test(codigo)) throw falla(422, 'Escribe la guía, por ejemplo LOE-0001001');
-    const [pre, num] = codigo.split('-');
-    const p = await uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.codigo = $1`, [`${pre}-${num.padStart(7, '0')}`]);
+    const codigo = String(url.searchParams.get('codigo') || '').replace(/\D/g, '');
+    if (codigo.length !== 10) throw falla(422, 'La guía tiene 10 números, por ejemplo 100 000 0008');
+    if (!guiaValida(codigo)) throw falla(422, 'Esa guía no existe: revisa el número (hay un dígito equivocado)');
+    const p = await uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.codigo = $1`, [codigo]);
     if (!p) throw falla(404, 'No hay un pedido con esa guía');
     return p;
   }],
@@ -216,22 +282,24 @@ module.exports = [
     for (const k of ['repartidor_recoge_id', 'repartidor_entrega_id']) if (k in cuerpo) cambios[k] = cuerpo[k] ? String(cuerpo[k]) : null;
     const cols = Object.keys(cambios);
     if (!cols.length) throw falla(422, 'Nada que cambiar');
+    // Quién recoge: solo mientras está por recoger. Quién entrega: hasta que sale a reparto.
+    const regla = [cambios.repartidor_recoge_id !== undefined ? ABIERTO_RECOGIDA : null, cambios.repartidor_entrega_id !== undefined ? ABIERTO_ENTREGA : null].filter(Boolean).join(' AND ');
     const r = await tx(u.id, ip, (c) => c.query(
-      `UPDATE pedidos SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 AND estado IN ('por_recoger', 'en_camino')`,
+      `UPDATE pedidos SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 AND ${regla}`,
       [params[0], ...cols.map((k) => cambios[k])]));
-    if (!r.rowCount) throw falla(409, 'Ese pedido ya está cerrado');
+    if (!r.rowCount) throw falla(409, 'Ese pedido ya avanzó: ya no se puede cambiar ese repartidor');
     return unPedido(params[0]);
   }],
   // Soporte: liberar (cerrar) un pedido — cancelado, o no entregado con motivo
   ['POST', /^\/api\/admin\/pedidos\/([0-9a-f-]{36})\/estado$/, async ({ req, ip, params, cuerpo }) => {
     const u = await sesion.exigir(req, 'admin');
     const nuevo = cuerpo.estado;
-    if (!['en_camino', 'entregado', 'no_entregado', 'cancelado'].includes(nuevo)) throw falla(422, 'Estado no válido');
+    if (!['recogido', 'en_bodega', 'en_reparto', 'entregado', 'devolucion', 'no_entregado', 'cancelado'].includes(nuevo)) throw falla(422, 'Estado no válido');
     const motivo = MOTIVOS.includes(cuerpo.motivo) ? cuerpo.motivo : null, nota = texto(cuerpo.nota, 0, 300) || null;
-    if (nuevo === 'no_entregado' && !motivo) throw falla(422, 'Elige el motivo');
+    if (['no_entregado', 'devolucion'].includes(nuevo) && !motivo) throw falla(422, 'Elige el motivo');
     if (motivo === 'otro' && !nota) throw falla(422, 'Explica el motivo');
     await tx(u.id, ip, async (c) => {
-      const r = await c.query('UPDATE pedidos SET estado = $2 WHERE id = $1', [params[0], nuevo]);
+      const r = await c.query('UPDATE pedidos SET estado = $2 WHERE id = $1', [params[0], nuevo]);   // la base revisa que el paso sea válido
       if (!r.rowCount) throw falla(404, 'No existe ese pedido');
       if (motivo) await c.query('INSERT INTO pedido_eventos (pedido_id, usuario_id, motivo, nota) VALUES ($1, $2, $3, $4)', [params[0], u.id, motivo, nota]);
     });
@@ -246,12 +314,13 @@ module.exports = [
     const { modo, col } = despachoDe(url);
     const desde = { dia: "jornada_de(p.creado) = jornada_de(now())", semana: "p.creado > now() - interval '7 days'", mes: "p.creado > now() - interval '1 month'",
       semestre: "p.creado > now() - interval '6 months'", ano: "p.creado > now() - interval '1 year'", historico: 'true' }[url.searchParams.get('periodo')] || "jornada_de(p.creado) = jornada_de(now())";
-    const abierto = modo === 'recogida' ? "p.estado = 'por_recoger'" : "p.estado IN ('por_recoger', 'en_camino')";
+    const abierto = 'p.' + (modo === 'recogida' ? ABIERTO_RECOGIDA : ABIERTO_ENTREGA);
     const asignado = modo === 'recogida' ? 'p.repartidor_recoge_id' : 'p.repartidor_entrega_id';
     return { modo, conteos: await todos(
       `SELECT ${col} AS territorio_id, count(*) FILTER (WHERE ${desde})::int AS total,
               count(*) FILTER (WHERE ${abierto})::int AS abiertos,
-              count(*) FILTER (WHERE ${abierto} AND ${asignado} IS NULL)::int AS sin_asignar
+              count(*) FILTER (WHERE ${abierto} AND ${asignado} IS NULL)::int AS sin_asignar,
+              count(*) FILTER (WHERE ${abierto} AND p.reintentos > 0)::int AS reintentos
          FROM pedidos p JOIN comercios c ON c.id = p.comercio_id
         WHERE ${col} IS NOT NULL AND (${desde} OR ${abierto})
         GROUP BY 1`) };
@@ -261,10 +330,10 @@ module.exports = [
     await sesion.exigir(req, 'admin');
     const { modo, col } = despachoDe(url);
     const t = url.searchParams.get('territorio');
-    const abierto = modo === 'recogida' ? "p.estado = 'por_recoger'" : "p.estado IN ('por_recoger', 'en_camino')";
+    const abierto = 'p.' + (modo === 'recogida' ? ABIERTO_RECOGIDA : ABIERTO_ENTREGA);
     return { pedidos: await todos(
       `SELECT ${CAMPOS} ${DESDE} WHERE ${abierto} AND ${t === 'ninguno' ? `${col} IS NULL` : `${col} = $1`}
-        ORDER BY ${modo === 'recogida' ? 'c.direccion' : 'p.direccion'}, p.creado`, t === 'ninguno' ? [] : [String(t || '')]) };
+        ORDER BY ${modo === 'recogida' ? 'c.direccion' : 'p.reintentos DESC, p.direccion'}, p.creado`, t === 'ninguno' ? [] : [String(t || '')]) };
   }],
   // Asignar quién recoge o quién entrega, varios pedidos a la vez (null = quitar la asignación)
   ['POST', /^\/api\/admin\/despacho\/asignar$/, async ({ req, ip, cuerpo }) => {
@@ -273,7 +342,7 @@ module.exports = [
     const lista = Array.isArray(cuerpo.asignaciones) ? cuerpo.asignaciones : null;
     if (!modo || !lista || !lista.length || lista.length > 2000) throw falla(422, 'Asignaciones no válidas');
     const colRep = modo === 'recogida' ? 'repartidor_recoge_id' : 'repartidor_entrega_id';
-    const abierto = modo === 'recogida' ? "estado = 'por_recoger'" : "estado IN ('por_recoger', 'en_camino')";
+    const abierto = modo === 'recogida' ? ABIERTO_RECOGIDA : ABIERTO_ENTREGA;
     const reps = [...new Set(lista.map((a) => a.repartidor_id).filter(Boolean))];
     if (reps.length) {
       const ok = await todos(`SELECT u.id FROM usuarios u JOIN repartidores r ON r.usuario_id = u.id WHERE u.id = ANY($1::uuid[]) AND u.estado = 'activo'`, [reps]);

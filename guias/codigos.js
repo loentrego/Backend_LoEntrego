@@ -1,6 +1,10 @@
 // =====================================================================
 //  LoEntrego · Códigos de guía
 //
+//  ⚠️ FORMATO VIEJO. Desde la migración 3 la guía es de 10 dígitos (9 de consecutivo + 1 de
+//  verificación Luhn) y la arma la base con guia_nueva(). Lo de abajo (prefijo del repartidor)
+//  queda solo como referencia y para el prefijo que se guarda al registrar un repartidor.
+//
 //  Cada repartidor tiene un PREFIJO de 3 letras y su propio CONTADOR de
 //  pedidos. El código del pedido es  PREFIJO-NNNNNNN  (3 letras + 7 dígitos),
 //  por ejemplo CRE-0000001 para el primer pedido de Camilo Restrepo.
