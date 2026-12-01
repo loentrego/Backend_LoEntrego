@@ -11,7 +11,7 @@ const { execFile } = require('node:child_process');
 const { uno, todos, tx } = require('../db');
 const sesion = require('../sesion');
 const { falla, texto, re } = require('../http');
-const { featureCollection, GEOM } = require('./admin');
+const { featureCollection, guardarAreas } = require('./admin');
 
 const RAIZ = process.env.RAIZ_LOENTREGO || '/srv/loentrego';
 const DOMINIO = process.env.DOMINIO || 'loentrego.com';
@@ -203,30 +203,7 @@ module.exports = [
   ['PUT', /^\/api\/sistema\/nginx\/(.+)$/, async ({ req }) => { await sesion.exigir(req, 'sistema'); throw falla(501, 'Los sitios de Nginx se cambian por SSH (necesita root).'); }],
   ['POST', /^\/api\/sistema\/nginx\/(probar|aplicar)$/, async ({ req }) => { await sesion.exigir(req, 'sistema'); throw falla(501, 'Probar y recargar Nginx se hace por SSH: sudo nginx -t && sudo systemctl reload nginx'); }],
 
-  // ---------- Áreas (el técnico las edita en el mapa de sistema) ----------
-  ['PUT', /^\/api\/sistema\/areas$/, async ({ req, ip, cuerpo }) => {
-    const u = await sesion.exigir(req, 'sistema');
-    const feats = Array.isArray(cuerpo.features) ? cuerpo.features : null;
-    if (!feats || !feats.length || feats.length > 100) throw falla(422, 'Se espera un FeatureCollection con al menos un área');
-    const areas = feats.map((f) => {
-      const p = f.properties || {};
-      const id = Number(p.id ?? f.id), nombre = texto(p.nombre, 2, 40), tarifa = Number(p.tarifa);
-      if (!Number.isInteger(id) || id < 1 || !nombre || !(tarifa >= 0)) throw falla(422, `Área incompleta: ${p.nombre || id}`);
-      if (!f.geometry || !['Polygon', 'MultiPolygon'].includes(f.geometry.type)) throw falla(422, `El área ${nombre} no tiene contorno`);
-      return { id, nombre, tarifa, activa: p.activa !== false, geo: JSON.stringify(f.geometry) };
-    });
-    await tx(u.id, ip, async (c) => {
-      for (const a of areas) {
-        await c.query(
-          `INSERT INTO areas (id, nombre, tarifa, activa, contorno) VALUES ($1, $2, $3, $4, ${GEOM('$5')})
-           ON CONFLICT (id) DO UPDATE SET nombre = EXCLUDED.nombre, tarifa = EXCLUDED.tarifa, activa = EXCLUDED.activa, contorno = EXCLUDED.contorno
-           WHERE (areas.nombre, areas.tarifa, areas.activa, areas.contorno) IS DISTINCT FROM (EXCLUDED.nombre, EXCLUDED.tarifa, EXCLUDED.activa, EXCLUDED.contorno)`,
-          [a.id, a.nombre, a.tarifa, a.activa, a.geo]);
-      }
-      await c.query('DELETE FROM areas WHERE NOT (id = ANY($1::int[]))', [areas.map((a) => a.id)]);
-      await c.query(`SELECT setval(pg_get_serial_sequence('areas', 'id'), (SELECT max(id) FROM areas))`);
-    });
-    return { ok: true, areas: areas.length };
-  }],
+  // ---------- Áreas (se editan en el mapa del admin de operación; el técnico conserva la ruta) ----------
+  ['PUT', /^\/api\/sistema\/areas$/, async ({ req, ip, cuerpo }) => guardarAreas(await sesion.exigir(req, 'sistema'), ip, cuerpo)],
 ];
 module.exports.featureCollection = featureCollection;

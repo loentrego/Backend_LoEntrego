@@ -11,6 +11,34 @@ const featureCollection = (filas) => ({
 });
 const GEOM = (col) => `ST_CollectionExtract(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(${col}), 4326)), 3)`;
 
+// Guarda todas las áreas de cobertura (FeatureCollection completo): crea, cambia y borra las que ya no vienen
+async function guardarAreas(u, ip, cuerpo) {
+  const feats = Array.isArray(cuerpo.features) ? cuerpo.features : null;
+  if (!feats || !feats.length || feats.length > 100) throw falla(422, 'Se espera un FeatureCollection con al menos un área');
+  const areas = feats.map((f) => {
+    const p = f.properties || {};
+    const id = Number(p.id ?? f.id), nombre = texto(p.nombre, 2, 40), tarifa = Number(p.tarifa);
+    if (!Number.isInteger(id) || id < 1 || !nombre || !(tarifa >= 0)) throw falla(422, `Área incompleta: ${p.nombre || id}`);
+    if (!f.geometry || !['Polygon', 'MultiPolygon'].includes(f.geometry.type)) throw falla(422, `El área ${nombre} no tiene contorno`);
+    return { id, nombre, tarifa, activa: p.activa !== false, geo: JSON.stringify(f.geometry) };
+  });
+  const ids = areas.map((x) => x.id);
+  const enUso = await uno('SELECT count(*)::int AS n FROM comercios WHERE NOT (area_id = ANY($1::int[]))', [ids]);
+  if (enUso.n) throw falla(409, 'No se puede borrar un área que tiene comercios. Muévelos de área primero.');
+  await tx(u.id, ip, async (c) => {
+    for (const x of areas) {
+      await c.query(
+        `INSERT INTO areas (id, nombre, tarifa, activa, contorno) VALUES ($1, $2, $3, $4, ${GEOM('$5')})
+         ON CONFLICT (id) DO UPDATE SET nombre = EXCLUDED.nombre, tarifa = EXCLUDED.tarifa, activa = EXCLUDED.activa, contorno = EXCLUDED.contorno
+         WHERE (areas.nombre, areas.tarifa, areas.activa, areas.contorno) IS DISTINCT FROM (EXCLUDED.nombre, EXCLUDED.tarifa, EXCLUDED.activa, EXCLUDED.contorno)`,
+        [x.id, x.nombre, x.tarifa, x.activa, x.geo]);
+    }
+    await c.query('DELETE FROM areas WHERE NOT (id = ANY($1::int[]))', [ids]);
+    await c.query(`SELECT setval(pg_get_serial_sequence('areas', 'id'), (SELECT max(id) FROM areas))`);
+  });
+  return { ok: true, areas: areas.length };
+}
+
 module.exports = [
   // ---------- Repartidores ----------
   ['GET', /^\/api\/admin\/repartidores$/, async ({ req }) => {
@@ -58,7 +86,8 @@ module.exports = [
     return { admins: await todos(`SELECT u.id, u.nombre, l.nombre AS logistica FROM usuarios u JOIN logisticas l ON l.id = u.logistica_id WHERE u.rol = 'admin' AND u.estado = 'activo' ORDER BY u.nombre`) };
   }],
 
-  // ---------- Áreas de cobertura (solo lectura para el admin; el técnico las edita en el panel de sistema) ----------
+  // ---------- Áreas de cobertura: el admin de operación las ve y las edita en el mapa (pestaña Áreas) ----------
+  ['PUT', /^\/api\/admin\/areas$/, async ({ req, ip, cuerpo }) => guardarAreas(await sesion.exigir(req, 'admin'), ip, cuerpo)],
   ['GET', /^\/api\/admin\/areas$/, async ({ req }) => {
     await sesion.exigir(req, 'admin');
     return featureCollection(await todos(
@@ -101,3 +130,4 @@ module.exports = [
 ];
 module.exports.featureCollection = featureCollection;
 module.exports.GEOM = GEOM;
+module.exports.guardarAreas = guardarAreas;
