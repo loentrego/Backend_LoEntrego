@@ -112,20 +112,28 @@ module.exports = [
     return unPedido(params[0]);
   }],
 
-  // Entregar al repartidor: el comercio escanea su código (o digita cédula + código) y con un toque quedan recogidos
+  // Entregar al repartidor: el comercio escanea su código (6 dígitos que cambian; o los digita) y ve qué entregarle.
+  // El código se busca solo entre los repartidores que tienen recogidas en este comercio. Queda un pase de 20 min
+  // para confirmar con calma; se entregan exactamente los pedidos que el comercio vio.
   ['GET', /^\/api\/comercio\/repartidor$/, async ({ req, url }) => {
     const u = await sesion.exigir(req, 'comercio');
-    const r = await carnet.verificar(url.searchParams.get('codigo'));
-    const pedidos = await todos(`SELECT p.id, p.codigo, p.destinatario_nombre, p.direccion FROM pedidos p
-      WHERE p.comercio_id = $1 AND p.repartidor_recoge_id = $2 AND p.estado = 'por_recoger' ORDER BY p.creado`, [u.id, r.id]);
-    return { repartidor: { nombre: r.nombre }, pedidos };
+    const cand = (await todos(`SELECT DISTINCT repartidor_recoge_id AS id FROM pedidos
+      WHERE comercio_id = $1 AND estado = 'por_recoger' AND repartidor_recoge_id IS NOT NULL`, [u.id])).map((x) => x.id);
+    const r = await carnet.verificar({ codigo: url.searchParams.get('codigo'), pase: url.searchParams.get('pase') }, { quien: u.id, candidatos: cand });
+    const pedidos = await todos(`SELECT p.id, p.codigo, p.destinatario_nombre, p.direccion, p.cobro::float AS cobro, tl.nombre AS localidad
+      FROM pedidos p LEFT JOIN territorios tl ON tl.id = p.localidad_id
+      WHERE p.comercio_id = $1 AND p.repartidor_recoge_id = $2 AND p.estado = 'por_recoger' ORDER BY p.codigo`, [u.id, r.id]);
+    return { repartidor: { nombre: r.nombre }, pase: r.pase, pase_min: carnet.PASE_MIN, pedidos };
   }],
   ['POST', /^\/api\/comercio\/entregar$/, async ({ req, ip, cuerpo }) => {
     const u = await sesion.exigir(req, 'comercio');
-    const r = await carnet.verificar(cuerpo.codigo);
+    const r = await carnet.verificar({ codigo: cuerpo.codigo, pase: cuerpo.pase }, { quien: u.id,
+      candidatos: (await todos(`SELECT DISTINCT repartidor_recoge_id AS id FROM pedidos WHERE comercio_id = $1 AND estado = 'por_recoger' AND repartidor_recoge_id IS NOT NULL`, [u.id])).map((x) => x.id) });
+    const ids = Array.isArray(cuerpo.ids) ? cuerpo.ids.filter((x) => /^[0-9a-f-]{36}$/.test(x)) : null;
     const n = await tx(u.id, ip, async (c) => (await c.query(
-      `UPDATE pedidos SET estado = 'recogido' WHERE comercio_id = $1 AND repartidor_recoge_id = $2 AND estado = 'por_recoger'`, [u.id, r.id])).rowCount);
-    if (!n) throw falla(409, `${r.nombre} no tiene pedidos tuyos por recoger`);
+      `UPDATE pedidos SET estado = 'recogido' WHERE comercio_id = $1 AND repartidor_recoge_id = $2 AND estado = 'por_recoger'
+         ${ids ? 'AND id = ANY($3::uuid[])' : ''}`, ids ? [u.id, r.id, ids] : [u.id, r.id])).rowCount);
+    if (!n) throw falla(409, `${r.nombre} ya no tiene esos pedidos por recoger`);
     return { ok: true, entregados: n, repartidor: { nombre: r.nombre } };
   }],
 
@@ -134,7 +142,7 @@ module.exports = [
   ['GET', /^\/api\/repartidor\/carnet$/, async ({ req }) => {
     const u = await sesion.exigir(req, 'repartidor');
     const r = await uno('SELECT documento, encode(carnet_secreto, \'hex\') AS secreto FROM repartidores WHERE usuario_id = $1', [u.id]);
-    return { nombre: u.nombre, documento: r.documento, secreto: r.secreto, paso: carnet.PASO, digitos: carnet.DIGITOS };
+    return { nombre: u.nombre, secreto: r.secreto, paso: carnet.PASO, digitos: carnet.DIGITOS };
   }],
   ['GET', /^\/api\/repartidor\/pedidos$/, async ({ req }) => {
     const u = await sesion.exigir(req, 'repartidor');
@@ -180,22 +188,22 @@ module.exports = [
   }],
 
   // ================= BODEGA (admin) =================
-  //  Escanea al repartidor (o escribe su cédula si el celular no prende) y ve qué hay que hacer con él:
+  //  Escanea al repartidor (o escribe sus 6 números, o su cédula si el celular no prende) y ve qué hay que hacer con él:
   //  recibir lo que recogió, entregarle lo que va a repartir o recibir sus devoluciones. Cada uno, un toque.
   ['GET', /^\/api\/bodega\/repartidor$/, async ({ req, url }) => {
-    await sesion.exigir(req, 'admin');
-    const r = await carnet.verificar(url.searchParams.get('codigo'), { soloCedula: true });
+    const u = await sesion.exigir(req, 'admin');
+    const r = await carnet.verificar({ codigo: url.searchParams.get('codigo'), pase: url.searchParams.get('pase') }, { quien: u.id, soloCedula: true });
     const n = await uno(`SELECT
         count(*) FILTER (WHERE estado = 'recogido' AND repartidor_recoge_id = $1)::int AS recibir,
         count(*) FILTER (WHERE estado = 'en_bodega' AND repartidor_entrega_id = $1)::int AS entregar,
         count(*) FILTER (WHERE estado = 'devolucion' AND repartidor_entrega_id = $1)::int AS devoluciones,
         count(*) FILTER (WHERE estado IN ('por_recoger', 'recogido') AND repartidor_entrega_id = $1)::int AS por_llegar
       FROM pedidos WHERE $1 IN (repartidor_recoge_id, repartidor_entrega_id)`, [r.id]);
-    return { repartidor: { id: r.id, nombre: r.nombre, documento: r.documento }, ...n };
+    return { repartidor: { id: r.id, nombre: r.nombre, celular: r.celular }, pase: r.pase, ...n };
   }],
   ['POST', /^\/api\/bodega\/(recibir|entregar|devoluciones)$/, async ({ req, ip, params, cuerpo }) => {
     const u = await sesion.exigir(req, 'admin');
-    const r = await carnet.verificar(cuerpo.codigo, { soloCedula: true });
+    const r = await carnet.verificar({ codigo: cuerpo.codigo, pase: cuerpo.pase }, { quien: u.id, soloCedula: true });
     const q = {
       recibir: `UPDATE pedidos SET estado = 'en_bodega' WHERE estado = 'recogido' AND repartidor_recoge_id = $1`,
       entregar: `UPDATE pedidos SET estado = 'en_reparto' WHERE estado = 'en_bodega' AND repartidor_entrega_id = $1`,
