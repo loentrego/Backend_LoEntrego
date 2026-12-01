@@ -3,12 +3,18 @@
 //    la manda sola; JavaScript no la puede leer) y en la base solo se guarda su hash.
 //  · Todas las sesiones se cierran a las 2:00 a. m. de Colombia (cierre_sesion en la base).
 //  · Una cuenta retirada no entra; una pausada sí entra, pero no crea ni recibe pedidos (lo frena la base).
+//  · El panel de sistema (el técnico) usa su propia cookie (le_sesion_sis): así, en el mismo navegador, entrar
+//    con otra cuenta al panel de operación no le cambia la sesión al técnico, ni al revés.
 'use strict';
 const crypto = require('node:crypto');
 const { uno, q } = require('./db');
 const { leerCookies, falla } = require('./http');
 
 const COOKIE = 'le_sesion';
+const COOKIE_SIS = 'le_sesion_sis';
+// La pide el panel de sistema: sus llamadas van a /api/sistema/… o traen la cabecera X-Panel: sistema
+const delSistema = (req) => req.headers['x-panel'] === 'sistema' || String(req.url || '').startsWith('/api/sistema/');
+const tokenDe = (req) => { const ck = leerCookies(req); return delSistema(req) ? ck[COOKIE_SIS] || ck[COOKIE] : ck[COOKIE]; };
 const hash = (t) => crypto.createHash('sha256').update(t).digest('hex');
 
 async function crear(usuarioId, req, ip) {
@@ -21,14 +27,15 @@ async function crear(usuarioId, req, ip) {
   return { token, vence: s.vence };
 }
 
-function cookie(token, vence) {
-  const base = `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`;
-  return token ? `${base}; Expires=${new Date(vence).toUTCString()}` : `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+function cookie(token, vence, sistema = false) {
+  const n = sistema ? COOKIE_SIS : COOKIE;
+  const base = `${n}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`;
+  return token ? `${base}; Expires=${new Date(vence).toUTCString()}` : `${n}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 }
 
 /** Quién está pidiendo (o null). */
 async function quien(req) {
-  const token = leerCookies(req)[COOKIE];
+  const token = tokenDe(req);
   if (!token || token.length > 100) return null;
   return uno(
     `SELECT u.id, u.usuario, u.nombre, u.rol, u.estado, u.correo, u.celular, u.logistica_id, u.puede_liquidar, u.acceso_sistema,
@@ -50,8 +57,8 @@ async function exigir(req, ...permisos) {
 }
 
 async function cerrar(req) {
-  const token = leerCookies(req)[COOKIE];
+  const token = tokenDe(req);
   if (token) await q('UPDATE sesiones SET revocado_en = now() WHERE token_hash = $1 AND revocado_en IS NULL', [hash(token)]);
 }
 
-module.exports = { crear, cookie, quien, exigir, cerrar, hash };
+module.exports = { crear, cookie, quien, exigir, cerrar, hash, delSistema };

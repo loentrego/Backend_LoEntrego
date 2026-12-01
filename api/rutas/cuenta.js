@@ -44,13 +44,13 @@ module.exports = [
       throw falla(403, sitio === 'admin' ? 'Esta cuenta entra por la app: app.loentrego.com' : 'Esta cuenta entra por el panel: admin.loentrego.com');
     }
     const s = await sesion.crear(u.id, req, ip);
-    return { estado: 200, cuerpo: { ...publico({ ...u, vence: s.vence }), destino: destino.ruta }, cabeceras: { 'Set-Cookie': sesion.cookie(s.token, s.vence) } };
+    return { estado: 200, cuerpo: { ...publico({ ...u, vence: s.vence }), destino: destino.ruta }, cabeceras: { 'Set-Cookie': sesion.cookie(s.token, s.vence, !!u.acceso_sistema) } };   // el técnico, en su propia cookie
   }],
 
   // POST /api/salir
   ['POST', /^\/api\/salir$/, async ({ req }) => {
     await sesion.cerrar(req);
-    return { estado: 200, cuerpo: { ok: true }, cabeceras: { 'Set-Cookie': sesion.cookie(null) } };
+    return { estado: 200, cuerpo: { ok: true }, cabeceras: { 'Set-Cookie': sesion.cookie(null, null, sesion.delSistema(req)) } };
   }],
 
   // GET /api/yo
