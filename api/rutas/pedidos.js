@@ -162,7 +162,10 @@ module.exports = [
         (SELECT round(avg(extract(epoch FROM p.cerrado_en - p.en_camino_en) / 60))::int FROM pedidos p
            WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado = 'entregado' AND p.en_camino_en IS NOT NULL AND ${enPeriodo('p.cerrado_en', per)}) AS min_entrega,
         (SELECT round(avg(extract(epoch FROM p.en_camino_en - p.creado) / 60))::int FROM pedidos p
-           WHERE p.repartidor_recoge_id = r.usuario_id AND p.en_camino_en IS NOT NULL AND ${enPeriodo('p.en_camino_en', per)}) AS min_recogida
+           WHERE p.repartidor_recoge_id = r.usuario_id AND p.en_camino_en IS NOT NULL AND ${enPeriodo('p.en_camino_en', per)}) AS min_recogida,
+        -- efectividad a la primera: de lo que cerró, cuánto entregó sin ninguna novedad
+        (SELECT round(100.0 * count(*) FILTER (WHERE p.estado = 'entregado' AND NOT EXISTS (SELECT 1 FROM pedido_eventos ev WHERE ev.pedido_id = p.id)) / nullif(count(*), 0))::int
+           FROM pedidos p WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado IN ('entregado', 'no_entregado') AND ${enPeriodo('p.cerrado_en', per)}) AS primera_pct
       FROM repartidores r`);
     const dias = PERIODOS[per];
     const comercios = await todos(`
@@ -172,7 +175,12 @@ module.exports = [
         round(avg(p.cobro) FILTER (WHERE p.cobro > 0))::int AS cobro_prom,
         round(avg(p.tarifa))::int AS envio_prom,
         round(count(p.id)::numeric / greatest(1, ${dias ? `least(${dias}, ` : '('}(jornada_de(now()) - jornada_de(u.creado)) + 1)), 1)::float AS pedidos_dia,
-        (SELECT count(*)::int FROM pedido_eventos ev JOIN pedidos q ON q.id = ev.pedido_id WHERE q.comercio_id = c.id AND ${enPeriodo('ev.ocurrido', per)}) AS novedades
+        (SELECT count(*)::int FROM pedido_eventos ev JOIN pedidos q ON q.id = ev.pedido_id WHERE q.comercio_id = c.id AND ${enPeriodo('ev.ocurrido', per)}) AS novedades,
+        -- % de sus pedidos cerrados que no se entregaron a la primera (no entregado o con alguna novedad)
+        round(100.0 * count(p.id) FILTER (WHERE p.estado = 'no_entregado' OR (p.estado = 'entregado' AND EXISTS (SELECT 1 FROM pedido_eventos ev WHERE ev.pedido_id = p.id))) / nullif(count(p.id) FILTER (WHERE p.estado IN ('entregado', 'no_entregado')), 0))::int AS no_primera_pct,
+        -- hora en que más pedidos registra (hora de Bogotá)
+        (SELECT extract(hour FROM q.creado AT TIME ZONE 'America/Bogota')::int FROM pedidos q
+           WHERE q.comercio_id = c.id AND q.estado <> 'cancelado' AND ${enPeriodo('q.creado', per)} GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1) AS hora_pico
       FROM comercios c JOIN usuarios u ON u.id = c.id
       LEFT JOIN pedidos p ON p.comercio_id = c.id AND p.estado <> 'cancelado' AND ${enPeriodo('p.creado', per)}
       GROUP BY c.id, u.creado`);
