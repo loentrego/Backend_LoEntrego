@@ -37,6 +37,12 @@ function despachoDe(url) {
   return { modo, capa, col: `${modo === 'recogida' ? 'c' : 'p'}.${capa === 'upz' ? 'upz_id' : 'localidad_id'}` };
 }
 
+
+// ---------- Métricas por periodo (Cuentas del admin) ----------
+//  dia = la jornada de hoy (2:00 a. m. a 2:00 a. m.); los demás, hacia atrás desde ahora; historico = todo.
+const PERIODOS = { dia: 1, semana: 7, mes: 30, '6m': 182, ano: 365, historico: null };
+const periodoDe = (url) => (url.searchParams.get('periodo') in PERIODOS ? url.searchParams.get('periodo') : 'dia');
+const enPeriodo = (col, per) => (per === 'dia' ? `jornada_de(${col}) = jornada_de(now())` : PERIODOS[per] ? `${col} >= now() - interval '${PERIODOS[per]} days'` : 'true');
 const unPedido = (id) => uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.id = $1`, [id]);
 // Para el repartidor: además, qué parte le toca (recoger, entregar o las dos)
 const unPedidoRep = (id, uid) => uno(`SELECT ${CAMPOS}, (p.repartidor_recoge_id = $2) AS me_toca_recoger, (p.repartidor_entrega_id = $2) AS me_toca_entregar ${DESDE} WHERE p.id = $1`, [id, uid]);
@@ -143,6 +149,57 @@ module.exports = [
   ['GET', /^\/api\/admin\/pedidos$/, async ({ req }) => {
     await sesion.exigir(req, 'admin');
     return { pedidos: await todos(`SELECT ${CAMPOS} ${DESDE} WHERE ${VIGENTE} ORDER BY p.creado DESC LIMIT 1000`) };
+  }],
+  // Métricas de repartidores y comercios en un periodo (todo calculado en la base)
+  ['GET', /^\/api\/admin\/metricas$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const per = periodoDe(url);
+    const repartidores = await todos(`
+      SELECT r.usuario_id AS id,
+        (SELECT count(*)::int FROM pedidos p WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado = 'entregado' AND ${enPeriodo('p.cerrado_en', per)}) AS entregados,
+        (SELECT count(*)::int FROM pedidos p WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado = 'no_entregado' AND ${enPeriodo('p.cerrado_en', per)}) AS no_entregados,
+        (SELECT count(*)::int FROM pedido_eventos ev WHERE ev.usuario_id = r.usuario_id AND ${enPeriodo('ev.ocurrido', per)}) AS novedades,
+        (SELECT round(avg(extract(epoch FROM p.cerrado_en - p.en_camino_en) / 60))::int FROM pedidos p
+           WHERE p.repartidor_entrega_id = r.usuario_id AND p.estado = 'entregado' AND p.en_camino_en IS NOT NULL AND ${enPeriodo('p.cerrado_en', per)}) AS min_entrega,
+        (SELECT round(avg(extract(epoch FROM p.en_camino_en - p.creado) / 60))::int FROM pedidos p
+           WHERE p.repartidor_recoge_id = r.usuario_id AND p.en_camino_en IS NOT NULL AND ${enPeriodo('p.en_camino_en', per)}) AS min_recogida
+      FROM repartidores r`);
+    const dias = PERIODOS[per];
+    const comercios = await todos(`
+      SELECT c.id,
+        count(p.id)::int AS pedidos,
+        count(p.id) FILTER (WHERE p.estado = 'entregado')::int AS entregados,
+        round(avg(p.cobro) FILTER (WHERE p.cobro > 0))::int AS cobro_prom,
+        round(avg(p.tarifa))::int AS envio_prom,
+        round(count(p.id)::numeric / greatest(1, ${dias ? `least(${dias}, ` : '('}(jornada_de(now()) - jornada_de(u.creado)) + 1)), 1)::float AS pedidos_dia,
+        (SELECT count(*)::int FROM pedido_eventos ev JOIN pedidos q ON q.id = ev.pedido_id WHERE q.comercio_id = c.id AND ${enPeriodo('ev.ocurrido', per)}) AS novedades
+      FROM comercios c JOIN usuarios u ON u.id = c.id
+      LEFT JOIN pedidos p ON p.comercio_id = c.id AND p.estado <> 'cancelado' AND ${enPeriodo('p.creado', per)}
+      GROUP BY c.id, u.creado`);
+    return { periodo: per, repartidores, comercios };
+  }],
+  // Las novedades detrás del número: las que reportó un repartidor, o las de los pedidos de un comercio
+  ['GET', /^\/api\/admin\/metricas\/novedades$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const per = periodoDe(url), tipo = url.searchParams.get('tipo'), id = url.searchParams.get('id') || '';
+    if (!['repartidor', 'comercio'].includes(tipo) || !/^[0-9a-f-]{36}$/.test(id)) throw falla(422, 'Falta a quién');
+    const novedades = await todos(`
+      SELECT ev.motivo, ev.nota, ev.ocurrido, uq.nombre AS reporta, uq.rol AS reporta_rol,
+             p.codigo, p.estado, p.destinatario_nombre, p.direccion, uc.nombre AS comercio
+      FROM pedido_eventos ev JOIN pedidos p ON p.id = ev.pedido_id JOIN usuarios uq ON uq.id = ev.usuario_id JOIN usuarios uc ON uc.id = p.comercio_id
+      WHERE ${tipo === 'repartidor' ? 'ev.usuario_id = $1' : 'p.comercio_id = $1'} AND ${enPeriodo('ev.ocurrido', per)}
+      ORDER BY ev.ocurrido DESC LIMIT 200`, [id]);
+    return { novedades };
+  }],
+  // Pasar pedidos: los pedidos abiertos de un repartidor creados en una fecha (o un pedido por su guía)
+  ['GET', /^\/api\/admin\/pedidos\/buscar$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const codigo = String(url.searchParams.get('codigo') || '').trim().toUpperCase();
+    if (!/^[A-Z]{3}-[0-9]{1,7}$/.test(codigo)) throw falla(422, 'Escribe la guía, por ejemplo LOE-0001001');
+    const [pre, num] = codigo.split('-');
+    const p = await uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.codigo = $1`, [`${pre}-${num.padStart(7, '0')}`]);
+    if (!p) throw falla(404, 'No hay un pedido con esa guía');
+    return p;
   }],
   // Soporte: cambiar quién recoge o quién entrega (mientras el pedido siga abierto)
   ['PATCH', /^\/api\/admin\/pedidos\/([0-9a-f-]{36})$/, async ({ req, ip, params, cuerpo }) => {
