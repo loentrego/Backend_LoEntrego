@@ -1,9 +1,10 @@
 # LoEntrego · Backend
 
-Por ahora este repositorio tiene solo dos partes. La API, la base de datos y lo demás vienen después; el diseño completo está en Técnico (`tecnico_loentrego`).
+La API (Node.js), la configuración de Nginx y el generador de guías. La base de datos y el diseño completo están en Técnico (`tecnico_loentrego`).
 
 | Carpeta | Qué es |
 |---|---|
+| `api/` | La API: sesiones, comercios, pedidos, repartidor, bodega, despacho del admin y panel de sistema. |
 | `nginx/` | Configuración de Nginx del VPS: los 3 sitios (web, app y admin), lo común, la página de mantenimiento y el paso de `/api` a la API. |
 | `guias/` | Generador de guías: el código de cada pedido (prefijo del repartidor + su contador) y el PDF de la etiqueta de 10 × 5 cm. |
 
@@ -58,3 +59,13 @@ res.type('application/pdf').send(pdf);
 Campos de cada pedido: `codigo`, `nombre`, `telefono`, `direccion`, `notas`, `zona`, `area` (`bogota` · `funza` · `soacha`), `cobro` (0 = pagado).
 
 Los códigos de barras de los PDF de ejemplo se probaron con un lector (zbar) y se leen bien.
+
+## Entregas: el repartidor se las toma escaneando
+
+- Las **recogidas** las asigna el admin (Mapa → Recogida o el detalle del pedido).
+- Las **entregas** no las asigna nadie. Cuando el repartidor terminó sus recogidas, en bodega escanea la guía de cada
+  paquete: `POST /api/repartidor/tomar` `{ codigo }`. El pedido queda a su nombre y **en reparto**, y su ruta sigue
+  el orden en que escaneó (`entrega_asignado_en`).
+- Se rechaza si aún tiene recogidas pendientes, si el pedido no está en bodega o si ya es de otro repartidor.
+- Una devolución que vuelve a bodega queda sin repartidor (lo hace la base) y otro la puede escanear.
+- `PATCH /api/admin/pedidos/:id` con `repartidor_entrega_id` y `POST /api/admin/despacho/asignar` con `modo: entrega` responden 403.
