@@ -47,7 +47,8 @@ Dibuja la etiqueta diseñada en Branding (`branding_loentrego/etiquetas`): 10 ×
 
 - **Versión `tinta`** (por defecto): solo negro, para impresora térmica o láser.
 - **Versión `color`**: con los colores de la marca.
-- Una guía por página; se pueden imprimir varias en un solo PDF.
+- `generarGuias`: una guía por página de 10 × 5 cm. `generarHojas`: hojas carta con 8 guías, líneas de corte y holgura (3 mm a los lados, 5 mm arriba y abajo).
+- El comercio las descarga en `GET /api/comercio/pedidos/:id/guia` (una) y `GET /api/comercio/guias` (todas las de la jornada, sin las canceladas).
 - Usa **PDFKit**, sin navegador, para que sea rápido y liviano en el VPS. Las fuentes Outfit e Inter vienen de `@fontsource`.
 
 ```js
@@ -56,7 +57,7 @@ const pdf = await generarGuias([pedido], { version: 'tinta' });   // Buffer
 res.type('application/pdf').send(pdf);
 ```
 
-Campos de cada pedido: `codigo`, `nombre`, `telefono`, `direccion`, `notas`, `zona`, `area` (`bogota` · `funza` · `soacha`), `cobro` (0 = pagado).
+Campos de cada pedido: `codigo`, `nombre`, `telefono`, `direccion`, `notas`, `zona`, `area` (`bogota` · `funza` · `soacha`), `cobro` (0 = pagado), `fecha_entrega` (AAAA-MM-DD: la jornada siguiente a la de creación).
 
 Los códigos de barras de los PDF de ejemplo se probaron con un lector (zbar) y se leen bien.
 

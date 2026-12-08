@@ -16,12 +16,14 @@ const sesion = require('../sesion');
 const { falla, re, texto, digitos } = require('../http');
 const geo = require('../geo');
 const carnet = require('../carnet');
+const { generarGuias, generarHojas } = require('../../guias/etiqueta-pdf');
 
 const MOTIVOS = ['no_contesta', 'ausente', 'direccion_errada', 'rechazado', 'reprogramado', 'no_se_pudo_recoger', 'otro'];
 // Lo que ven las pantallas de un pedido (sin coordenadas: no existen)
 const CAMPOS = `
   p.id, p.codigo, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
   p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en, p.entrega_asignado_en, p.recogido_en, p.en_bodega_en, p.reintentos,
+  (jornada_de(p.creado) + 1)::text AS fecha_entrega, (jornada_de(p.creado) = jornada_de(now())) AS de_hoy,
   p.localidad_id, tl.nombre AS localidad, p.upz_id, tu.nombre AS upz,
   c.localidad_id AS comercio_localidad_id, c.upz_id AS comercio_upz_id,
   p.comercio_id, uc.nombre AS comercio, c.direccion AS comercio_direccion, c.detalle AS comercio_detalle, uc.celular AS comercio_celular,
@@ -60,6 +62,17 @@ const enPeriodo = (col, per) => (per === 'dia' ? `jornada_de(${col}) = jornada_d
 const unPedido = (id) => uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.id = $1`, [id]);
 // Para el repartidor: además, qué parte le toca (recoger, entregar o las dos)
 const unPedidoRep = (id, uid) => uno(`SELECT ${CAMPOS}, (p.repartidor_recoge_id = $2) AS me_toca_recoger, (p.repartidor_entrega_id = $2) AS me_toca_entregar ${DESDE} WHERE p.id = $1`, [id, uid]);
+
+// ---------- Guías en PDF ----------
+//  fecha_entrega: la jornada siguiente a la de creación (la misma regla de la base).
+const CAMPOS_GUIA = `p.codigo, p.estado, p.destinatario_nombre AS nombre, p.destinatario_telefono AS telefono, p.direccion, p.notas,
+  p.cobro::float AS cobro, tl.nombre AS localidad, tl.municipio AS area, (jornada_de(p.creado) + 1)::text AS fecha_entrega`;
+const DESDE_GUIA = 'FROM pedidos p LEFT JOIN territorios tl ON tl.id = p.localidad_id';
+// "Soacha · Comuna 2 · Centro" → "Comuna 2 · Centro": el municipio ya va debajo en la etiqueta
+// Sin localidad, el municipio sale del final de la dirección ("…, Soacha"), donde lo pone la API al crear el pedido
+const paraGuia = (p) => ({ ...p, zona: String(p.localidad || '').replace(/^(Soacha|Funza) · /, ''),
+  area: p.area || (/,\s*([^,]+)$/.exec(p.direccion) || [])[1] || '' });
+const pdf = (cuerpo, nombre) => ({ estado: 200, cuerpo, cabeceras: { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${nombre}"` } });
 
 // Datos del destinatario que escribe el comercio
 function revisarDestino(b) {
@@ -107,6 +120,22 @@ module.exports = [
       [u.id, d.nombre, d.tel, (d.municipio ? `${d.direccion}, ${d.municipio}` : d.direccion).slice(0, 120), d.notas, d.cobro,
         c.tarifa, c.lugar.localidad_id, c.lugar.upz_id]));
     return { estado: 201, cuerpo: await unPedido(r.rows[0].id) };
+  }],
+  // La guía de un pedido: etiqueta de 10 × 5 cm
+  ['GET', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})\/guia$/, async ({ req, params }) => {
+    const u = await sesion.exigir(req, 'comercio');
+    const p = await uno(`SELECT ${CAMPOS_GUIA} ${DESDE_GUIA} WHERE p.id = $1 AND p.comercio_id = $2`, [params[0], u.id]);
+    if (!p) throw falla(404, 'No tienes ese pedido');
+    if (p.estado === 'cancelado') throw falla(409, 'Ese pedido está cancelado: no tiene guía');
+    return pdf(await generarGuias([paraGuia(p)]), `guia-${p.codigo}.pdf`);
+  }],
+  // Todas las guías de la jornada en hojas carta, con líneas de corte
+  ['GET', /^\/api\/comercio\/guias$/, async ({ req }) => {
+    const u = await sesion.exigir(req, 'comercio');
+    const lista = await todos(`SELECT ${CAMPOS_GUIA}, jornada_de(now())::text AS jornada ${DESDE_GUIA}
+      WHERE p.comercio_id = $1 AND p.estado <> 'cancelado' AND jornada_de(p.creado) = jornada_de(now()) ORDER BY p.codigo`, [u.id]);
+    if (!lista.length) throw falla(404, 'Hoy no has creado pedidos: no hay guías para descargar');
+    return pdf(await generarHojas(lista.map(paraGuia)), `guias-${lista[0].jornada}.pdf`);
   }],
   // Cancelar: solo mientras está por recoger (la base no deja otro paso)
   ['POST', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})\/cancelar$/, async ({ req, ip, params }) => {

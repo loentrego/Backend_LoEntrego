@@ -7,6 +7,11 @@ class ErrorApi extends Error {
 const falla = (estado, mensaje, extra) => new ErrorApi(estado, mensaje, extra);
 
 function responder(res, estado, cuerpo, cabeceras = {}) {
+  // Archivos (p. ej. el PDF de las guías): se envían tal cual; el Content-Type viene en las cabeceras
+  if (Buffer.isBuffer(cuerpo)) {
+    res.writeHead(estado, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Length': cuerpo.length, ...cabeceras });
+    return res.end(cuerpo);
+  }
   const texto = cuerpo === undefined ? '' : JSON.stringify(cuerpo);
   res.writeHead(estado, {
     'Content-Type': 'application/json; charset=utf-8',
