@@ -54,7 +54,12 @@ module.exports = [
   }],
 
   // GET /api/yo
-  ['GET', /^\/api\/yo$/, async ({ req }) => publico(await sesion.exigir(req))],
+  ['GET', /^\/api\/yo$/, async ({ req }) => {
+    const u = await sesion.exigir(req);
+    // El comercio también ve dónde se le recoge
+    const c = u.rol === 'comercio' ? await uno('SELECT direccion, detalle FROM comercios WHERE id = $1', [u.id]) : null;
+    return { ...publico(u), ...c };
+  }],
 
   // POST /api/yo/clave  { actual, nueva }  — cambiar mi contraseña (cierra mis otras sesiones)
   ['POST', /^\/api\/yo\/clave$/, async ({ req, cuerpo }) => {

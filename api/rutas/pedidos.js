@@ -153,6 +153,17 @@ module.exports = [
         c.tarifa, c.lugar.localidad_id, c.lugar.upz_id]));
     return { estado: 201, cuerpo: await unPedido(r.rows[0].id) };
   }],
+  // Calendario del historial: cuántos pedidos creó en cada día del mes (mes: AAAA-MM)
+  ['GET', /^\/api\/comercio\/historial\/dias$/, async ({ req, url }) => {
+    const u = await sesion.exigir(req, 'comercio');
+    const mes = url.searchParams.get('mes') || '';
+    if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(mes)) throw falla(422, 'Ese mes no es válido');
+    const filas = await todos(`SELECT jornada_de(p.creado)::text AS dia, count(*)::int AS n FROM pedidos p
+      WHERE p.comercio_id = $1 AND p.creado >= ($2::date::timestamp AT TIME ZONE 'America/Bogota')
+        AND p.creado < (($2::date + interval '1 month 1 day') AT TIME ZONE 'America/Bogota')
+        AND date_trunc('month', jornada_de(p.creado)::timestamp) = $2::date GROUP BY 1`, [u.id, `${mes}-01`]);
+    return { mes, dias: Object.fromEntries(filas.map((f) => [f.dia, f.n])) };
+  }],
   // La guía de un pedido: etiqueta de 10 × 5 cm
   ['GET', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})\/guia$/, async ({ req, url, params }) => {
     const u = await sesion.exigir(req, 'comercio');
