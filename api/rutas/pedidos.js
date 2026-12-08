@@ -23,7 +23,7 @@ const MOTIVOS = ['no_contesta', 'ausente', 'direccion_errada', 'rechazado', 'rep
 const CAMPOS = `
   p.id, p.codigo, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
   p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en, p.entrega_asignado_en, p.recogido_en, p.en_bodega_en, p.reintentos,
-  (jornada_de(p.creado) + 1)::text AS fecha_entrega, (jornada_de(p.creado) = jornada_de(now())) AS de_hoy,
+  jornada_de(p.creado)::text AS jornada, (jornada_de(p.creado) + 1)::text AS fecha_entrega, (jornada_de(p.creado) = jornada_de(now())) AS de_hoy,
   p.localidad_id, tl.nombre AS localidad, p.upz_id, tu.nombre AS upz,
   c.localidad_id AS comercio_localidad_id, c.upz_id AS comercio_upz_id,
   p.comercio_id, uc.nombre AS comercio, c.direccion AS comercio_direccion, c.detalle AS comercio_detalle, uc.celular AS comercio_celular,
@@ -110,12 +110,13 @@ module.exports = [
     const u = await sesion.exigir(req, 'comercio');
     return { pedidos: await todos(`SELECT ${CAMPOS} ${DESDE} WHERE p.comercio_id = $1 AND ${VIGENTE} ORDER BY p.creado DESC, p.id DESC LIMIT 1000`, [u.id]) };
   }],
-  // Historial: todos los pedidos cerrados, del más nuevo al más viejo, de a 30.
-  //  ver: entregados | fallidos · buscar: nombre, dirección o guía · despues_de: id del último que ya se mostró
+  // Historial: todos los pedidos (en el estado que estén), del más nuevo al más viejo, de a 30.
+  //  dia: AAAA-MM-DD, solo los creados en esa jornada · ver: entregados | fallidos · buscar: nombre, dirección o guía · despues_de: id del último que ya se mostró
   ['GET', /^\/api\/comercio\/historial$/, async ({ req, url }) => {
     const u = await sesion.exigir(req, 'comercio');
-    const estados = { entregados: "('entregado')", fallidos: "('no_entregado', 'cancelado')" }[url.searchParams.get('ver')] || "('entregado', 'no_entregado', 'cancelado')";
-    const params = [u.id], cond = [`p.comercio_id = $1`, `p.estado IN ${estados}`];
+    const estados = { entregados: "('entregado')", fallidos: "('no_entregado', 'cancelado')" }[url.searchParams.get('ver')];
+    const params = [u.id], cond = ['p.comercio_id = $1'];
+    if (estados) cond.push(`p.estado IN ${estados}`);
     const buscar = String(url.searchParams.get('buscar') || '').trim().slice(0, 60);
     if (buscar) {
       // Sin tildes ni mayúsculas; la guía se puede escribir con espacios (100 000 0008)
@@ -124,6 +125,12 @@ module.exports = [
       const o = [`strpos(${plano("p.destinatario_nombre || ' ' || p.direccion")}, ${plano('$2::text')}) > 0`];
       if (/^[\d\s]{3,}$/.test(buscar)) { params.push(digitos(buscar)); o.push('strpos(p.codigo, $3::text) > 0'); }
       cond.push(`(${o.join(' OR ')})`);
+    }
+    const dia = url.searchParams.get('dia') || '';
+    if (dia) {
+      const f = new Date(`${dia}T00:00:00Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dia) || Number.isNaN(+f) || f.toISOString().slice(0, 10) !== dia) throw falla(422, 'Esa fecha no es válida');
+      params.push(dia); cond.push(`jornada_de(p.creado) = $${params.length}::date`);
     }
     const desde = url.searchParams.get('despues_de') || '';
     if (/^[0-9a-f-]{36}$/.test(desde)) {
