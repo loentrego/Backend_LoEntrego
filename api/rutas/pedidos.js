@@ -72,6 +72,7 @@ const DESDE_GUIA = 'FROM pedidos p LEFT JOIN territorios tl ON tl.id = p.localid
 // Sin localidad, el municipio sale del final de la dirección ("…, Soacha"), donde lo pone la API al crear el pedido
 const paraGuia = (p) => ({ ...p, zona: String(p.localidad || '').replace(/^(Soacha|Funza) · /, ''),
   area: p.area || (/,\s*([^,]+)$/.exec(p.direccion) || [])[1] || '' });
+const versionDe = (url) => (url.searchParams.get('version') === 'color' ? 'color' : 'tinta');   // tinta = blanco y negro
 const pdf = (cuerpo, nombre) => ({ estado: 200, cuerpo, cabeceras: { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${nombre}"` } });
 
 // Datos del destinatario que escribe el comercio
@@ -104,9 +105,33 @@ module.exports = [
     const c = await cotizar(u.id, direccion, texto(cuerpo.municipio, 0, 40));
     return { tarifa: c.tarifa, area: c.lugar.area.nombre, direccion_encontrada: c.formateada };
   }],
+  // Lo del día: lo abierto (de cualquier fecha) y lo que se cerró en la jornada. Lo demás está en el historial.
   ['GET', /^\/api\/comercio\/pedidos$/, async ({ req }) => {
     const u = await sesion.exigir(req, 'comercio');
-    return { pedidos: await todos(`SELECT ${CAMPOS} ${DESDE} WHERE p.comercio_id = $1 AND (${VIGENTE} OR p.creado > now() - interval '7 days') ORDER BY p.creado DESC LIMIT 300`, [u.id]) };
+    return { pedidos: await todos(`SELECT ${CAMPOS} ${DESDE} WHERE p.comercio_id = $1 AND ${VIGENTE} ORDER BY p.creado DESC, p.id DESC LIMIT 1000`, [u.id]) };
+  }],
+  // Historial: todos los pedidos cerrados, del más nuevo al más viejo, de a 30.
+  //  ver: entregados | fallidos · buscar: nombre, dirección o guía · despues_de: id del último que ya se mostró
+  ['GET', /^\/api\/comercio\/historial$/, async ({ req, url }) => {
+    const u = await sesion.exigir(req, 'comercio');
+    const estados = { entregados: "('entregado')", fallidos: "('no_entregado', 'cancelado')" }[url.searchParams.get('ver')] || "('entregado', 'no_entregado', 'cancelado')";
+    const params = [u.id], cond = [`p.comercio_id = $1`, `p.estado IN ${estados}`];
+    const buscar = String(url.searchParams.get('buscar') || '').trim().slice(0, 60);
+    if (buscar) {
+      // Sin tildes ni mayúsculas; la guía se puede escribir con espacios (100 000 0008)
+      const plano = (s) => `translate(lower(${s}), 'áéíóúüñ', 'aeiouun')`;
+      params.push(buscar);
+      const o = [`strpos(${plano("p.destinatario_nombre || ' ' || p.direccion")}, ${plano('$2::text')}) > 0`];
+      if (/^[\d\s]{3,}$/.test(buscar)) { params.push(digitos(buscar)); o.push('strpos(p.codigo, $3::text) > 0'); }
+      cond.push(`(${o.join(' OR ')})`);
+    }
+    const desde = url.searchParams.get('despues_de') || '';
+    if (/^[0-9a-f-]{36}$/.test(desde)) {
+      params.push(desde);
+      cond.push(`(p.creado, p.id) < (SELECT x.creado, x.id FROM pedidos x WHERE x.id = $${params.length}::uuid AND x.comercio_id = $1)`);
+    }
+    const filas = await todos(`SELECT ${CAMPOS} ${DESDE} WHERE ${cond.join(' AND ')} ORDER BY p.creado DESC, p.id DESC LIMIT 31`, params);
+    return { pedidos: filas.slice(0, 30), hay_mas: filas.length > 30 };
   }],
   ['POST', /^\/api\/comercio\/pedidos$/, async ({ req, ip, cuerpo }) => {
     const u = await sesion.exigir(req, 'comercio');
@@ -122,20 +147,20 @@ module.exports = [
     return { estado: 201, cuerpo: await unPedido(r.rows[0].id) };
   }],
   // La guía de un pedido: etiqueta de 10 × 5 cm
-  ['GET', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})\/guia$/, async ({ req, params }) => {
+  ['GET', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})\/guia$/, async ({ req, url, params }) => {
     const u = await sesion.exigir(req, 'comercio');
     const p = await uno(`SELECT ${CAMPOS_GUIA} ${DESDE_GUIA} WHERE p.id = $1 AND p.comercio_id = $2`, [params[0], u.id]);
     if (!p) throw falla(404, 'No tienes ese pedido');
     if (p.estado === 'cancelado') throw falla(409, 'Ese pedido está cancelado: no tiene guía');
-    return pdf(await generarGuias([paraGuia(p)]), `guia-${p.codigo}.pdf`);
+    return pdf(await generarGuias([paraGuia(p)], { version: versionDe(url) }), `guia-${p.codigo}.pdf`);
   }],
   // Todas las guías de la jornada en hojas carta, con líneas de corte
-  ['GET', /^\/api\/comercio\/guias$/, async ({ req }) => {
+  ['GET', /^\/api\/comercio\/guias$/, async ({ req, url }) => {
     const u = await sesion.exigir(req, 'comercio');
     const lista = await todos(`SELECT ${CAMPOS_GUIA}, jornada_de(now())::text AS jornada ${DESDE_GUIA}
       WHERE p.comercio_id = $1 AND p.estado <> 'cancelado' AND jornada_de(p.creado) = jornada_de(now()) ORDER BY p.codigo`, [u.id]);
     if (!lista.length) throw falla(404, 'Hoy no has creado pedidos: no hay guías para descargar');
-    return pdf(await generarHojas(lista.map(paraGuia)), `guias-${lista[0].jornada}.pdf`);
+    return pdf(await generarHojas(lista.map(paraGuia), { version: versionDe(url) }), `guias-${lista[0].jornada}.pdf`);
   }],
   // Cancelar: solo mientras está por recoger (la base no deja otro paso)
   ['POST', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})\/cancelar$/, async ({ req, ip, params }) => {

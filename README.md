@@ -48,7 +48,7 @@ Dibuja la etiqueta diseñada en Branding (`branding_loentrego/etiquetas`): 10 ×
 - **Versión `tinta`** (por defecto): solo negro, para impresora térmica o láser.
 - **Versión `color`**: con los colores de la marca.
 - `generarGuias`: una guía por página de 10 × 5 cm. `generarHojas`: hojas carta con 8 guías, líneas de corte y holgura (3 mm a los lados, 5 mm arriba y abajo).
-- El comercio las descarga en `GET /api/comercio/pedidos/:id/guia` (una) y `GET /api/comercio/guias` (todas las de la jornada, sin las canceladas).
+- El comercio las descarga en `GET /api/comercio/pedidos/:id/guia` (una) y `GET /api/comercio/guias` (todas las de la jornada, sin las canceladas). Con `?version=color` salen a color; si no, en blanco y negro.
 - Usa **PDFKit**, sin navegador, para que sea rápido y liviano en el VPS. Las fuentes Outfit e Inter vienen de `@fontsource`.
 
 ```js
