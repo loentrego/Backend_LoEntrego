@@ -17,6 +17,7 @@ const { falla, re, texto, digitos } = require('../http');
 const geo = require('../geo');
 const carnet = require('../carnet');
 const { generarGuias, generarHojas } = require('../../guias/etiqueta-pdf');
+const fotos = require('../fotos');
 
 const MOTIVOS = ['no_contesta', 'ausente', 'direccion_errada', 'rechazado', 'reprogramado', 'no_se_pudo_recoger', 'otro'];
 // Lo que ven las pantallas de un pedido (sin coordenadas: no existen)
@@ -30,11 +31,13 @@ const CAMPOS = `
   p.repartidor_recoge_id, ur.nombre AS repartidor_recoge, p.repartidor_entrega_id, ue.nombre AS repartidor_entrega, ue.celular AS repartidor_entrega_celular,
   (SELECT json_build_object('motivo', ev.motivo, 'nota', ev.nota, 'ocurrido', ev.ocurrido)
      FROM pedido_eventos ev WHERE ev.pedido_id = p.id ORDER BY ev.ocurrido DESC LIMIT 1) AS novedad,
-  (SELECT count(*)::int FROM pedido_eventos ev WHERE ev.pedido_id = p.id) AS novedades`;
+  (SELECT count(*)::int FROM pedido_eventos ev WHERE ev.pedido_id = p.id) AS novedades,
+  ep.metodo_pago, (ep.foto_lugar IS NOT NULL) AS foto_lugar, (ep.foto_persona IS NOT NULL) AS foto_persona, (ep.foto_pago IS NOT NULL) AS foto_pago`;
 const DESDE = `
   FROM pedidos p JOIN comercios c ON c.id = p.comercio_id JOIN usuarios uc ON uc.id = c.id
   LEFT JOIN usuarios ur ON ur.id = p.repartidor_recoge_id LEFT JOIN usuarios ue ON ue.id = p.repartidor_entrega_id
-  LEFT JOIN territorios tl ON tl.id = p.localidad_id LEFT JOIN territorios tu ON tu.id = p.upz_id`;
+  LEFT JOIN territorios tl ON tl.id = p.localidad_id LEFT JOIN territorios tu ON tu.id = p.upz_id
+  LEFT JOIN entrega_pruebas ep ON ep.pedido_id = p.id`;
 // Lo vigente: lo abierto, más lo cerrado en la jornada actual (2:00 a. m. a 2:00 a. m.)
 const ABIERTOS = "('por_recoger', 'recogido', 'en_bodega', 'en_reparto', 'devolucion')";
 const VIGENTE = `(p.estado IN ${ABIERTOS} OR jornada_de(coalesce(p.cerrado_en, p.creado)) = jornada_de(now()))`;
@@ -265,7 +268,16 @@ module.exports = [
     if (!['entregado', 'devolucion'].includes(nuevo)) throw falla(422, 'Estado no válido');
     if (nuevo === 'entregado' && !['en_reparto', 'devolucion'].includes(p.estado)) throw falla(409, 'Ese pedido no está en reparto');
     if (nuevo === 'devolucion' && p.estado !== 'en_reparto') throw falla(409, 'Ese pedido no está en reparto');
-    let motivo = null, nota = null;
+    let motivo = null, nota = null, metodo = null;
+    if (nuevo === 'entregado') {
+      // Prueba de entrega: foto del lugar y de quien recibe; si había que cobrar, foto del pago y cómo pagó
+      const ep = await uno(`SELECT ep.foto_lugar, ep.foto_persona, ep.foto_pago, p.cobro::float AS cobro
+        FROM pedidos p LEFT JOIN entrega_pruebas ep ON ep.pedido_id = p.id WHERE p.id = $1`, [params[0]]);
+      const cobra = ep.cobro > 0;
+      metodo = cobra ? (['efectivo', 'virtual'].includes(cuerpo.metodo_pago) ? cuerpo.metodo_pago : null) : 'ya_pagado';
+      const faltan = [!ep.foto_lugar && 'la foto del lugar', !ep.foto_persona && 'la foto de quien recibe', cobra && !ep.foto_pago && 'la foto del pago', !metodo && 'cómo pagó'].filter(Boolean);
+      if (faltan.length) throw falla(422, `Falta ${faltan.join(', ').replace(/, ([^,]*)$/, ' y $1')}`);
+    }
     if (nuevo === 'devolucion') {
       motivo = MOTIVOS.includes(cuerpo.motivo) ? cuerpo.motivo : null;
       nota = texto(cuerpo.nota, 0, 300) || null;
@@ -274,9 +286,39 @@ module.exports = [
     }
     await tx(u.id, ip, async (c) => {
       await c.query('UPDATE pedidos SET estado = $2 WHERE id = $1', [params[0], nuevo]);
+      if (metodo) await c.query('UPDATE entrega_pruebas SET metodo_pago = $2, actualizado = now() WHERE pedido_id = $1', [params[0], metodo]);
       if (motivo) await c.query('INSERT INTO pedido_eventos (pedido_id, usuario_id, motivo, nota) VALUES ($1, $2, $3, $4)', [params[0], u.id, motivo, nota]);
     });
     return unPedidoRep(params[0], u.id);
+  }],
+  // Prueba de entrega: sube una foto { tipo: lugar | persona | pago, imagen: 'data:image/jpeg;base64,…' }.
+  //  La app la reduce antes de enviarla (unos 200 KB). Se puede volver a tomar: reemplaza la anterior.
+  ['POST', /^\/api\/repartidor\/pedidos\/([0-9a-f-]{36})\/foto$/, async ({ req, ip, params, cuerpo }) => {
+    const u = await sesion.exigir(req, 'repartidor');
+    const p = await uno('SELECT estado, repartidor_entrega_id FROM pedidos WHERE id = $1', [params[0]]);
+    if (!p || p.repartidor_entrega_id !== u.id) throw falla(404, 'No tienes ese pedido para entregar');
+    if (!['en_reparto', 'devolucion'].includes(p.estado)) throw falla(409, 'Ese pedido no está en reparto');
+    const tipo = fotos.TIPOS.includes(cuerpo.tipo) ? cuerpo.tipo : null;
+    if (!tipo) throw falla(422, 'Tipo de foto no válido');
+    const archivo = await fotos.guardar(params[0], tipo, cuerpo.imagen);
+    const viejo = await tx(u.id, ip, async (c) => {
+      const r = await c.query(`SELECT foto_${tipo} AS f FROM entrega_pruebas WHERE pedido_id = $1 FOR UPDATE`, [params[0]]);
+      await c.query(`INSERT INTO entrega_pruebas (pedido_id, repartidor_id, foto_${tipo}) VALUES ($1, $2, $3)
+        ON CONFLICT (pedido_id) DO UPDATE SET foto_${tipo} = EXCLUDED.foto_${tipo}, repartidor_id = EXCLUDED.repartidor_id, actualizado = now()`, [params[0], u.id, archivo]);
+      return r.rows[0]?.f;
+    });
+    if (viejo && viejo !== archivo) fotos.borrar(viejo);
+    return { ok: true, tipo };
+  }],
+  // Ver una foto de la entrega: el admin, el comercio dueño del pedido y el repartidor que lo entrega
+  ['GET', /^\/api\/pedidos\/([0-9a-f-]{36})\/foto\/(lugar|persona|pago)$/, async ({ req, params }) => {
+    const u = await sesion.exigir(req);
+    const f = await uno(`SELECT ep.foto_lugar, ep.foto_persona, ep.foto_pago, p.comercio_id, p.repartidor_entrega_id
+      FROM pedidos p JOIN entrega_pruebas ep ON ep.pedido_id = p.id WHERE p.id = $1`, [params[0]]);
+    const puede = f && (u.rol === 'admin' || (u.rol === 'comercio' && f.comercio_id === u.id) || (u.rol === 'repartidor' && f.repartidor_entrega_id === u.id));
+    const archivo = puede && f[`foto_${params[1]}`];
+    if (!archivo) throw falla(404, 'No hay esa foto');
+    return { estado: 200, cuerpo: await fotos.leer(archivo), cabeceras: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' } };
   }],
   // Novedad sin cerrar el pedido (un intento fallido, reprogramado…): queda en el historial y el pedido sigue en camino
   ['POST', /^\/api\/repartidor\/pedidos\/([0-9a-f-]{36})\/novedad$/, async ({ req, ip, params, cuerpo }) => {
