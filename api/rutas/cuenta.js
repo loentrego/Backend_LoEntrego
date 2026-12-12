@@ -2,7 +2,8 @@
 'use strict';
 const { uno, q, tx } = require('../db');
 const sesion = require('../sesion');
-const { falla } = require('../http');
+const { falla, re, texto, digitos } = require('../http');
+const geo = require('../geo');
 
 // A dónde va cada quien después de entrar (en su propio dominio)
 const DESTINO = {
@@ -59,6 +60,44 @@ module.exports = [
     // El comercio también ve dónde se le recoge
     const c = u.rol === 'comercio' ? await uno('SELECT direccion, detalle FROM comercios WHERE id = $1', [u.id]) : null;
     return { ...publico(u), ...c };
+  }],
+
+  // PATCH /api/yo  { celular?, correo?, direccion?, municipio?, detalle? } — mis datos de contacto.
+  //  El comercio también cambia dónde se le recoge: se vuelve a ubicar (área, localidad y UPZ).
+  //  Los pedidos que ya creó conservan su tarifa; solo cambia dónde los recogen.
+  ['PATCH', /^\/api\/yo$/, async ({ req, ip, cuerpo }) => {
+    const u = await sesion.exigir(req, 'comercio', 'repartidor');
+    const usu = {}, com = {}, campos = {};
+    if ('celular' in cuerpo) {
+      const v = digitos(cuerpo.celular);
+      if (re.celular.test(v)) usu.celular = v; else campos.celular = 'Celular de 10 dígitos que empiece por 3';
+    }
+    if ('correo' in cuerpo) {
+      const v = String(cuerpo.correo || '').trim().toLowerCase();
+      if (re.correo.test(v) && v.length <= 120) usu.correo = v; else campos.correo = 'Escribe un correo válido';
+    }
+    if (u.rol === 'comercio' && 'detalle' in cuerpo) {
+      const v = String(cuerpo.detalle ?? '').trim();
+      if (v.length <= 200) com.detalle = v || null; else campos.detalle = 'Máximo 200 caracteres';
+    }
+    if (u.rol === 'comercio' && 'direccion' in cuerpo) {
+      const v = texto(cuerpo.direccion, 5, 120);
+      if (!v) campos.direccion = 'Escribe la dirección de recogida (5 a 120 caracteres)';
+      else {
+        const municipio = texto(cuerpo.municipio, 0, 40);
+        const lugar = await geo.ubicarEnArea(await geo.ubicar(v, municipio));
+        Object.assign(com, { direccion: (municipio ? `${v}, ${municipio}` : v).slice(0, 120), area_id: lugar.area.id, localidad_id: lugar.localidad_id, upz_id: lugar.upz_id });
+      }
+    }
+    if (Object.keys(campos).length) throw falla(422, 'Revisa los campos marcados', { campos });
+    const set = (o, desde) => Object.keys(o).map((k, i) => `${k} = $${i + desde}`).join(', ');
+    await tx(u.id, ip, async (c) => {
+      if (Object.keys(usu).length) await c.query(`UPDATE usuarios SET ${set(usu, 2)} WHERE id = $1`, [u.id, ...Object.values(usu)]);
+      if (Object.keys(com).length) await c.query(`UPDATE comercios SET ${set(com, 2)} WHERE id = $1`, [u.id, ...Object.values(com)]);
+    });
+    const yo = await uno('SELECT celular, correo FROM usuarios WHERE id = $1', [u.id]);
+    const c = u.rol === 'comercio' ? await uno('SELECT direccion, detalle FROM comercios WHERE id = $1', [u.id]) : null;
+    return { ...publico({ ...u, ...yo }), ...c };
   }],
 
   // POST /api/yo/clave  { actual, nueva }  — cambiar mi contraseña (cierra mis otras sesiones)

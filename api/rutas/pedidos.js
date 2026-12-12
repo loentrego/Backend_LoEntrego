@@ -191,6 +191,44 @@ module.exports = [
     if (!lista.length) throw falla(404, 'Hoy no has creado pedidos: no hay guías para descargar');
     return pdf(await generarHojas(lista.map(paraGuia), { version: versionDe(url) }), `guias-${lista[0].jornada}.pdf`);
   }],
+  // Editar: nombre, celular, dirección y notas de quien recibe, solo mientras está por recoger.
+  //  Si cambia la dirección se vuelve a ubicar: cambian la tarifa, la localidad y la UPZ del destino.
+  ['PATCH', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})$/, async ({ req, ip, params, cuerpo }) => {
+    const u = await sesion.exigir(req, 'comercio');
+    const p = await uno('SELECT estado, direccion FROM pedidos WHERE id = $1 AND comercio_id = $2', [params[0], u.id]);
+    if (!p) throw falla(404, 'No tienes ese pedido');
+    if (p.estado !== 'por_recoger') throw falla(409, 'Ese pedido ya lo recogieron: ya no se puede editar');
+    const cambios = {}, campos = {};
+    if ('destinatario_nombre' in cuerpo) {
+      const v = texto(cuerpo.destinatario_nombre, 2, 80);
+      if (v) cambios.destinatario_nombre = v; else campos.nombre = 'Escribe el nombre de quien recibe';
+    }
+    if ('destinatario_telefono' in cuerpo) {
+      const v = digitos(cuerpo.destinatario_telefono);
+      if (re.celular.test(v)) cambios.destinatario_telefono = v; else campos.telefono = 'Celular de 10 dígitos que empiece por 3';
+    }
+    if ('notas' in cuerpo) {
+      const v = String(cuerpo.notas ?? '').trim();
+      if (v.length <= 300) cambios.notas = v || null; else campos.notas = 'Máximo 300 caracteres';
+    }
+    if ('direccion' in cuerpo) {
+      const v = texto(cuerpo.direccion, 5, 120);
+      if (!v) campos.direccion = 'Escribe la dirección de entrega';
+      else if (v !== p.direccion) {
+        const municipio = texto(cuerpo.municipio, 0, 40);
+        const c = await cotizar(u.id, v, municipio);
+        Object.assign(cambios, { direccion: (municipio ? `${v}, ${municipio}` : v).slice(0, 120), tarifa: c.tarifa, localidad_id: c.lugar.localidad_id, upz_id: c.lugar.upz_id });
+      }
+    }
+    if (Object.keys(campos).length) throw falla(422, 'Revisa los campos marcados', { campos });
+    const cols = Object.keys(cambios);
+    if (!cols.length) return unPedido(params[0]);
+    const r = await tx(u.id, ip, (c) => c.query(
+      `UPDATE pedidos SET ${cols.map((k, i) => `${k} = $${i + 3}`).join(', ')} WHERE id = $1 AND comercio_id = $2 AND estado = 'por_recoger'`,
+      [params[0], u.id, ...cols.map((k) => cambios[k])]));
+    if (!r.rowCount) throw falla(409, 'Ese pedido ya lo recogieron: ya no se puede editar');
+    return unPedido(params[0]);
+  }],
   // Cancelar: solo mientras está por recoger (la base no deja otro paso)
   ['POST', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})\/cancelar$/, async ({ req, ip, params }) => {
     const u = await sesion.exigir(req, 'comercio');
