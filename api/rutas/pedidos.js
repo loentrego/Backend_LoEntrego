@@ -24,7 +24,7 @@ const MOTIVOS = ['no_contesta', 'ausente', 'direccion_errada', 'rechazado', 'rep
 const CAMPOS = `
   p.id, p.codigo, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
   p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en, p.entrega_asignado_en, p.recogido_en, p.en_bodega_en, p.reintentos,
-  jornada_de(p.creado)::text AS jornada, (jornada_de(p.creado) + 1)::text AS fecha_entrega, (jornada_de(p.creado) = jornada_de(now())) AS de_hoy,
+  jornada_de(p.creado)::text AS jornada, coalesce(p.fecha_entrega, jornada_de(p.creado) + 1)::text AS fecha_entrega, (jornada_de(p.creado) = jornada_de(now())) AS de_hoy,
   p.localidad_id, tl.nombre AS localidad, p.upz_id, tu.nombre AS upz,
   c.localidad_id AS comercio_localidad_id, c.upz_id AS comercio_upz_id,
   p.comercio_id, uc.nombre AS comercio, c.direccion AS comercio_direccion, c.detalle AS comercio_detalle, uc.celular AS comercio_celular,
@@ -69,7 +69,7 @@ const unPedidoRep = (id, uid) => uno(`SELECT ${CAMPOS}, (p.repartidor_recoge_id 
 // ---------- Guías en PDF ----------
 //  fecha_entrega: la jornada siguiente a la de creación (la misma regla de la base).
 const CAMPOS_GUIA = `p.codigo, p.estado, p.destinatario_nombre AS nombre, p.destinatario_telefono AS telefono, p.direccion, p.notas,
-  p.cobro::float AS cobro, tl.nombre AS localidad, tl.municipio AS area, (jornada_de(p.creado) + 1)::text AS fecha_entrega`;
+  p.cobro::float AS cobro, tl.nombre AS localidad, tl.municipio AS area, coalesce(p.fecha_entrega, jornada_de(p.creado) + 1)::text AS fecha_entrega`;
 const DESDE_GUIA = 'FROM pedidos p LEFT JOIN territorios tl ON tl.id = p.localidad_id';
 // "Soacha · Comuna 2 · Centro" → "Comuna 2 · Centro": el municipio ya va debajo en la etiqueta
 // Sin localidad, el municipio sale del final de la dirección ("…, Soacha"), donde lo pone la API al crear el pedido
@@ -147,13 +147,21 @@ module.exports = [
     const u = await sesion.exigir(req, 'comercio');
     const { d, campos } = revisarDestino(cuerpo);
     if (Object.keys(campos).length) throw falla(422, 'Revisa los campos marcados', { campos });
+    // Fecha de entrega: opcional, desde mañana hasta 30 días (vacía = la jornada siguiente)
+    let fecha = null;
+    if (cuerpo.fecha_entrega) {
+      fecha = String(cuerpo.fecha_entrega);
+      const ok = /^\d{4}-\d{2}-\d{2}$/.test(fecha) && new Date(`${fecha}T00:00:00Z`).toISOString().slice(0, 10) === fecha;
+      const r = ok && await uno(`SELECT $1::date BETWEEN jornada_de(now()) + 1 AND jornada_de(now()) + 30 AS dentro`, [fecha]);
+      if (!r?.dentro) throw falla(422, 'Revisa los campos marcados', { campos: { fecha_entrega: 'Elige un día entre mañana y los próximos 30 días' } });
+    }
     const c = await cotizar(u.id, d.direccion, d.municipio);
     // Entra sin repartidores: el admin reparte el día por localidad o UPZ
     const r = await tx(u.id, ip, (cx) => cx.query(
-      `INSERT INTO pedidos (comercio_id, destinatario_nombre, destinatario_telefono, direccion, notas, cobro, tarifa, localidad_id, upz_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+      `INSERT INTO pedidos (comercio_id, destinatario_nombre, destinatario_telefono, direccion, notas, cobro, tarifa, localidad_id, upz_id, fecha_entrega)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
       [u.id, d.nombre, d.tel, (d.municipio ? `${d.direccion}, ${d.municipio}` : d.direccion).slice(0, 120), d.notas, d.cobro,
-        c.tarifa, c.lugar.localidad_id, c.lugar.upz_id]));
+        c.tarifa, c.lugar.localidad_id, c.lugar.upz_id, fecha]));
     return { estado: 201, cuerpo: await unPedido(r.rows[0].id) };
   }],
   // Calendario del historial: cuántos pedidos creó en cada día del mes (mes: AAAA-MM)
