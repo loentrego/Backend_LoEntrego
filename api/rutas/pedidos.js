@@ -22,7 +22,7 @@ const fotos = require('../fotos');
 const MOTIVOS = ['no_contesta', 'ausente', 'direccion_errada', 'rechazado', 'reprogramado', 'no_se_pudo_recoger', 'otro'];
 // Lo que ven las pantallas de un pedido (sin coordenadas: no existen)
 const CAMPOS = `
-  p.id, p.codigo, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
+  p.id, p.codigo, s.codigo AS solicitud, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
   p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en, p.entrega_asignado_en, p.recogido_en, p.en_bodega_en, p.reintentos,
   jornada_de(p.creado)::text AS jornada, coalesce(p.fecha_entrega, jornada_de(p.creado) + 1)::text AS fecha_entrega, (jornada_de(p.creado) = jornada_de(now())) AS de_hoy,
   p.localidad_id, tl.nombre AS localidad, p.upz_id, tu.nombre AS upz,
@@ -35,6 +35,7 @@ const CAMPOS = `
   ep.metodo_pago, (ep.foto_lugar IS NOT NULL) AS foto_lugar, (ep.foto_persona IS NOT NULL) AS foto_persona, (ep.foto_pago IS NOT NULL) AS foto_pago`;
 const DESDE = `
   FROM pedidos p JOIN comercios c ON c.id = p.comercio_id JOIN usuarios uc ON uc.id = c.id
+  JOIN solicitudes s ON s.id = p.solicitud_id   -- número de solicitud: los pedidos del comercio en esa jornada
   LEFT JOIN usuarios ur ON ur.id = p.repartidor_recoge_id LEFT JOIN usuarios ue ON ue.id = p.repartidor_entrega_id
   LEFT JOIN territorios tl ON tl.id = p.localidad_id LEFT JOIN territorios tu ON tu.id = p.upz_id
   LEFT JOIN entrega_pruebas ep ON ep.pedido_id = p.id`;
@@ -245,8 +246,8 @@ module.exports = [
     const cand = (await todos(`SELECT DISTINCT repartidor_recoge_id AS id FROM pedidos
       WHERE comercio_id = $1 AND estado = 'por_recoger' AND repartidor_recoge_id IS NOT NULL`, [u.id])).map((x) => x.id);
     const r = await carnet.verificar({ codigo: url.searchParams.get('codigo'), pase: url.searchParams.get('pase') }, { quien: u.id, candidatos: cand });
-    const pedidos = await todos(`SELECT p.id, p.codigo, p.destinatario_nombre, p.direccion, p.cobro::float AS cobro, tl.nombre AS localidad
-      FROM pedidos p LEFT JOIN territorios tl ON tl.id = p.localidad_id
+    const pedidos = await todos(`SELECT p.id, p.codigo, s.codigo AS solicitud, p.destinatario_nombre, p.direccion, p.cobro::float AS cobro, tl.nombre AS localidad
+      FROM pedidos p JOIN solicitudes s ON s.id = p.solicitud_id LEFT JOIN territorios tl ON tl.id = p.localidad_id
       WHERE p.comercio_id = $1 AND p.repartidor_recoge_id = $2 AND p.estado = 'por_recoger' ORDER BY p.codigo`, [u.id, r.id]);
     return { repartidor: { nombre: r.nombre }, pase: r.pase, pase_min: carnet.PASE_MIN, pedidos };
   }],
