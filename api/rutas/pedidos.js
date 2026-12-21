@@ -25,6 +25,7 @@ const CAMPOS = `
   p.id, p.codigo, s.codigo AS solicitud, p.estado, p.destinatario_nombre, p.destinatario_telefono, p.direccion, p.notas,
   p.cobro::float AS cobro, p.tarifa::float AS tarifa, p.creado, p.en_camino_en, p.cerrado_en, p.entrega_asignado_en, p.recogido_en, p.en_bodega_en, p.reintentos,
   jornada_de(p.creado)::text AS jornada, coalesce(p.fecha_entrega, jornada_de(p.creado) + 1)::text AS fecha_entrega, (jornada_de(p.creado) = jornada_de(now())) AS de_hoy,
+  (p.cerrado_en IS NOT NULL AND jornada_de(p.cerrado_en) = jornada_de(now())) AS cerrado_hoy, jornada_de(now())::text AS hoy,
   p.localidad_id, tl.nombre AS localidad, p.upz_id, tu.nombre AS upz,
   c.localidad_id AS comercio_localidad_id, c.upz_id AS comercio_upz_id,
   p.comercio_id, uc.nombre AS comercio, c.direccion AS comercio_direccion, c.detalle AS comercio_detalle, uc.celular AS comercio_celular,
@@ -62,7 +63,9 @@ function despachoDe(url) {
 //  dia = la jornada de hoy (2:00 a. m. a 2:00 a. m.); los demás, hacia atrás desde ahora; historico = todo.
 const PERIODOS = { dia: 1, semana: 7, mes: 30, '6m': 182, ano: 365, historico: null };
 const periodoDe = (url) => (url.searchParams.get('periodo') in PERIODOS ? url.searchParams.get('periodo') : 'dia');
-const enPeriodo = (col, per) => (per === 'dia' ? `jornada_de(${col}) = jornada_de(now())` : PERIODOS[per] ? `${col} >= now() - interval '${PERIODOS[per]} days'` : 'true');
+// Todo se mide en jornadas completas (2:00 a. m. a 2:00 a. m., Bogotá): "semana" = las últimas 7 jornadas contando la de hoy.
+//  Así hoy, semana, mes… nunca parten una jornada por la mitad ni cambian según la hora a la que se consulte.
+const enPeriodo = (col, per) => (PERIODOS[per] ? `jornada_de(${col}) > jornada_de(now()) - ${PERIODOS[per]}` : 'true');
 const unPedido = (id) => uno(`SELECT ${CAMPOS} ${DESDE} WHERE p.id = $1`, [id]);
 // Para el repartidor: además, qué parte le toca (recoger, entregar o las dos)
 const unPedidoRep = (id, uid) => uno(`SELECT ${CAMPOS}, (p.repartidor_recoge_id = $2) AS me_toca_recoger, (p.repartidor_entrega_id = $2) AS me_toca_entregar ${DESDE} WHERE p.id = $1`, [id, uid]);
@@ -294,6 +297,9 @@ module.exports = [
     if (!p) throw falla(404, 'No hay un pedido con esa guía');
     if (p.repartidor_entrega_id === u.id && ['en_reparto', 'devolucion'].includes(p.estado)) throw falla(409, 'Ese pedido ya está en tu ruta', { id: p.id });
     if (p.repartidor_entrega_id && p.repartidor_entrega_id !== u.id) throw falla(409, `Ese pedido ya lo tiene ${p.repartidor_entrega || 'otro repartidor'}`);
+    // Un pedido con fecha de entrega programada para otro día no sale de la bodega antes de tiempo
+    const prog = await uno(`SELECT (p.fecha_entrega > jornada_de(now())) AS antes, to_char(p.fecha_entrega, 'DD/MM') AS dia FROM pedidos p WHERE p.id = $1`, [p.id]);
+    if (prog?.antes) throw falla(409, `Ese pedido es para entregar el ${prog.dia}: déjalo en la bodega hasta ese día`);
     if (p.estado !== 'en_bodega') {
       const txt = { por_recoger: 'todavía no lo han recogido', recogido: 'todavía no lo han recibido en bodega', entregado: 'ya fue entregado',
         no_entregado: 'ya se devolvió al comercio', cancelado: 'está cancelado' }[p.estado] || 'no está en bodega';
@@ -513,8 +519,8 @@ module.exports = [
   ['GET', /^\/api\/admin\/despacho$/, async ({ req, url }) => {
     await sesion.exigir(req, 'admin');
     const { modo, col } = despachoDe(url);
-    const desde = { dia: "jornada_de(p.creado) = jornada_de(now())", semana: "p.creado > now() - interval '7 days'", mes: "p.creado > now() - interval '1 month'",
-      semestre: "p.creado > now() - interval '6 months'", ano: "p.creado > now() - interval '1 year'", historico: 'true' }[url.searchParams.get('periodo')] || "jornada_de(p.creado) = jornada_de(now())";
+    const per = { semestre: '6m' }[url.searchParams.get('periodo')] || url.searchParams.get('periodo');
+    const desde = enPeriodo('p.creado', per in PERIODOS ? per : 'dia');   // mismas jornadas completas que las métricas
     const abierto = 'p.' + (modo === 'recogida' ? ABIERTO_RECOGIDA : VER_ENTREGA);
     const asignado = modo === 'recogida' ? 'p.repartidor_recoge_id' : 'p.repartidor_entrega_id';
     return { modo, conteos: await todos(
