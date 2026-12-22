@@ -195,8 +195,7 @@ module.exports = [
     if (!lista.length) throw falla(404, 'Hoy no has creado pedidos: no hay guías para descargar');
     return pdf(await generarHojas(lista.map(paraGuia), { version: versionDe(url) }), `guias-${lista[0].jornada}.pdf`);
   }],
-  // Editar: nombre, celular, dirección y notas de quien recibe, solo mientras está por recoger.
-  //  Si cambia la dirección se vuelve a ubicar: cambian la tarifa, la localidad y la UPZ del destino.
+  // Editar: nombre, celular y notas de quien recibe, solo mientras está por recoger. La dirección no se edita.
   ['PATCH', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})$/, async ({ req, ip, params, cuerpo }) => {
     const u = await sesion.exigir(req, 'comercio');
     const p = await uno('SELECT estado, direccion FROM pedidos WHERE id = $1 AND comercio_id = $2', [params[0], u.id]);
@@ -215,15 +214,8 @@ module.exports = [
       const v = String(cuerpo.notas ?? '').trim();
       if (v.length <= 300) cambios.notas = v || null; else campos.notas = 'Máximo 300 caracteres';
     }
-    if ('direccion' in cuerpo) {
-      const v = texto(cuerpo.direccion, 5, 120);
-      if (!v) campos.direccion = 'Escribe la dirección de entrega';
-      else if (v !== p.direccion) {
-        const municipio = texto(cuerpo.municipio, 0, 40);
-        const c = await cotizar(u.id, v, municipio);
-        Object.assign(cambios, { direccion: (municipio ? `${v}, ${municipio}` : v).slice(0, 120), tarifa: c.tarifa, localidad_id: c.lugar.localidad_id, upz_id: c.lugar.upz_id });
-      }
-    }
+    // La dirección no la cambia el comercio: fija la tarifa, la zona y la ruta. Si está mal, se cancela y se crea de nuevo.
+    if ('direccion' in cuerpo || 'municipio' in cuerpo) throw falla(409, 'La dirección no se puede cambiar: si está mal, cancela el pedido y créalo de nuevo');
     if (Object.keys(campos).length) throw falla(422, 'Revisa los campos marcados', { campos });
     const cols = Object.keys(cambios);
     if (!cols.length) return unPedido(params[0]);
