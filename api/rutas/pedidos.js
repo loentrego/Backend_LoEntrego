@@ -80,6 +80,9 @@ const DESDE_GUIA = 'FROM pedidos p LEFT JOIN territorios tl ON tl.id = p.localid
 const paraGuia = (p) => ({ ...p, zona: String(p.localidad || '').replace(/^(Soacha|Funza) · /, ''),
   area: p.area || (/,\s*([^,]+)$/.exec(p.direccion) || [])[1] || '' });
 const versionDe = (url) => (url.searchParams.get('version') === 'color' ? 'color' : 'tinta');   // tinta = blanco y negro
+// 1 columna = una guía por página de 100 × 50 mm (térmica de etiquetas); 2 = hoja carta con dos columnas y líneas de corte
+const columnasDe = (url) => (url.searchParams.get('columnas') === '1' ? 1 : 2);
+const pdfGuias = (lista, url) => (columnasDe(url) === 1 ? generarGuias : generarHojas)(lista, { version: versionDe(url) });
 const pdf = (cuerpo, nombre) => ({ estado: 200, cuerpo, cabeceras: { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${nombre}"` } });
 
 // Datos del destinatario que escribe el comercio
@@ -185,7 +188,7 @@ module.exports = [
     const p = await uno(`SELECT ${CAMPOS_GUIA} ${DESDE_GUIA} WHERE p.id = $1 AND p.comercio_id = $2`, [params[0], u.id]);
     if (!p) throw falla(404, 'No tienes ese pedido');
     if (p.estado === 'cancelado') throw falla(409, 'Ese pedido está cancelado: no tiene guía');
-    return pdf(await generarGuias([paraGuia(p)], { version: versionDe(url) }), `guia-${p.codigo}.pdf`);
+    return pdf(await pdfGuias([paraGuia(p)], url), `guia-${p.codigo}.pdf`);
   }],
   // Todas las guías de la jornada en hojas carta, con líneas de corte
   ['GET', /^\/api\/comercio\/guias$/, async ({ req, url }) => {
@@ -193,7 +196,7 @@ module.exports = [
     const lista = await todos(`SELECT ${CAMPOS_GUIA}, jornada_de(now())::text AS jornada ${DESDE_GUIA}
       WHERE p.comercio_id = $1 AND p.estado <> 'cancelado' AND jornada_de(p.creado) = jornada_de(now()) ORDER BY p.codigo`, [u.id]);
     if (!lista.length) throw falla(404, 'Hoy no has creado pedidos: no hay guías para descargar');
-    return pdf(await generarHojas(lista.map(paraGuia), { version: versionDe(url) }), `guias-${lista[0].jornada}.pdf`);
+    return pdf(await pdfGuias(lista.map(paraGuia), url), `guias-${lista[0].jornada}.pdf`);
   }],
   // Editar: nombre, celular y notas de quien recibe, solo mientras está por recoger. La dirección no se edita.
   ['PATCH', /^\/api\/comercio\/pedidos\/([0-9a-f-]{36})$/, async ({ req, ip, params, cuerpo }) => {

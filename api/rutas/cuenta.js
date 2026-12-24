@@ -58,11 +58,11 @@ module.exports = [
   ['GET', /^\/api\/yo$/, async ({ req }) => {
     const u = await sesion.exigir(req);
     // El comercio también ve dónde se le recoge
-    const c = u.rol === 'comercio' ? await uno('SELECT direccion, detalle FROM comercios WHERE id = $1', [u.id]) : null;
+    const c = u.rol === 'comercio' ? await uno('SELECT direccion, detalle, guia_version, guia_columnas FROM comercios WHERE id = $1', [u.id]) : null;
     return { ...publico(u), ...c };
   }],
 
-  // PATCH /api/yo  { celular?, correo?, direccion?, municipio?, detalle? } — mis datos de contacto.
+  // PATCH /api/yo  { celular?, correo?, direccion?, municipio?, detalle?, guia_version?, guia_columnas? } — mis datos y cómo imprimo.
   //  El comercio también cambia dónde se le recoge: se vuelve a ubicar (área, localidad y UPZ).
   //  Los pedidos que ya creó conservan su tarifa; solo cambia dónde los recogen.
   ['PATCH', /^\/api\/yo$/, async ({ req, ip, cuerpo }) => {
@@ -80,6 +80,14 @@ module.exports = [
       const v = String(cuerpo.detalle ?? '').trim();
       if (v.length <= 200) com.detalle = v || null; else campos.detalle = 'Máximo 200 caracteres';
     }
+    // Cómo imprime sus guías (Mi cuenta → Guías e impresión)
+    if (u.rol === 'comercio' && 'guia_version' in cuerpo) {
+      if (['tinta', 'color'].includes(cuerpo.guia_version)) com.guia_version = cuerpo.guia_version; else campos.guia_version = 'Elige blanco y negro o color';
+    }
+    if (u.rol === 'comercio' && 'guia_columnas' in cuerpo) {
+      const n = Number(cuerpo.guia_columnas);
+      if (n === 1 || n === 2) com.guia_columnas = n; else campos.guia_columnas = 'Elige 1 o 2 columnas';
+    }
     if (u.rol === 'comercio' && 'direccion' in cuerpo) {
       const v = texto(cuerpo.direccion, 5, 120);
       if (!v) campos.direccion = 'Escribe la dirección de recogida (5 a 120 caracteres)';
@@ -96,7 +104,7 @@ module.exports = [
       if (Object.keys(com).length) await c.query(`UPDATE comercios SET ${set(com, 2)} WHERE id = $1`, [u.id, ...Object.values(com)]);
     });
     const yo = await uno('SELECT celular, correo FROM usuarios WHERE id = $1', [u.id]);
-    const c = u.rol === 'comercio' ? await uno('SELECT direccion, detalle FROM comercios WHERE id = $1', [u.id]) : null;
+    const c = u.rol === 'comercio' ? await uno('SELECT direccion, detalle, guia_version, guia_columnas FROM comercios WHERE id = $1', [u.id]) : null;
     return { ...publico({ ...u, ...yo }), ...c };
   }],
 
