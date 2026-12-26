@@ -11,7 +11,8 @@
 //                rápido suele recoger desde que se le asigna.
 //   · cercanía:  qué tan cerca queda de sus otras paradas de hoy (para armar un recorrido con sentido).
 //   · carga:     cuánto le cabe todavía (reparte parejo).
-//  Reglas duras: tope de pedidos y de paradas por repartidor y, si el admin lo pide, "solo su zona".
+//  Reglas duras (todas opcionales): tope de paquetes de cada repartidor (el suyo o, si no tiene, el general), tope de
+//  paradas y, si el admin lo pide, "solo su zona". Un tope vacío es sin límite.
 //  Un comercio va completo a un solo repartidor (todas sus recogidas de hoy en una sola parada).
 'use strict';
 
@@ -26,7 +27,7 @@ const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
 
 /**
  * @param {object} e
- * @param {Array<{id,nombre,zonas:string[]}>} e.equipo
+ * @param {Array<{id,nombre,zonas:string[],max_paquetes?:number|null}>} e.equipo   max_paquetes = tope propio de ese día
  * @param {Array<{comercio_id,nombre,direccion,localidad_id,localidad,upz_id,upz,punto,pedidos:string[],fijo?:string}>} e.paradas   fijo = repartidor que ya recoge ahí
  * @param {Object<string,{pedidos:number,paradas:Array<{nombre,punto}>}>} e.llevan    lo que ya tiene cada repartidor
  * @param {{comercio:Object<string,number>, upz:Object<string,number>, minutos:number|null}} e.historial[repId]
@@ -34,8 +35,13 @@ const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
  */
 function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
   const W = { zona: reglas.peso_zona, historial: reglas.peso_historial, cercania: reglas.peso_cercania, carga: reglas.peso_carga };
+  const SIN = Infinity;
+  const topeDe = (r) => r.max_paquetes || reglas.max_pedidos || SIN;          // el suyo, si no el general, si no sin límite
+  const maxParadas = reglas.max_comercios || SIN;
+  const totalPed = paradas.reduce((n, p) => n + p.pedidos.length, 0);
+  const referencia = Math.max(1, Math.ceil((totalPed + Object.values(llevan).reduce((n, l) => n + (l.pedidos || 0), 0)) / Math.max(1, equipo.length)));
   const estado = new Map(equipo.map((r) => [r.id, {
-    ...r, zonas: new Set(r.zonas || []),
+    ...r, zonas: new Set(r.zonas || []), tope: topeDe(r),
     pedidos: (llevan[r.id] && llevan[r.id].pedidos) || 0,
     paradasPrevias: (llevan[r.id] && llevan[r.id].paradas) || [],
     asignadas: [],
@@ -49,9 +55,9 @@ function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
   function evaluar(r, p) {
     const n = p.pedidos.length;
     const vacio = r.pedidos === 0 && !r.paradasPrevias.length && !r.asignadas.length;
-    const grande = n > reglas.max_pedidos;   // un comercio que por sí solo pasa el tope: va completo a alguien libre
-    if (r.pedidos + n > reglas.max_pedidos && !(grande && vacio)) return { no: grande ? `tiene ${n} pedidos (más que el tope de ${reglas.max_pedidos}) y nadie está libre` : `${r.nombre} llegaría a más de ${reglas.max_pedidos} pedidos` };
-    if (r.paradasPrevias.length + r.asignadas.length + 1 > reglas.max_comercios) return { no: `${r.nombre} ya tiene ${reglas.max_comercios} paradas` };
+    const grande = n > r.tope;   // un comercio que por sí solo pasa el tope: va completo a alguien libre
+    if (r.pedidos + n > r.tope && !(grande && vacio)) return { no: grande ? `tiene ${n} pedidos (más que el tope de ${r.tope}) y nadie está libre` : `${r.nombre} llegaría a más de ${r.tope} paquetes` };
+    if (r.paradasPrevias.length + r.asignadas.length + 1 > maxParadas) return { no: `${r.nombre} ya tiene ${maxParadas} paradas` };
     const enZona = r.zonas.size ? (r.zonas.has(p.localidad_id) || r.zonas.has(p.upz_id)) : null;
     if (reglas.solo_su_zona && enZona === false) return { no: `queda fuera de las zonas de ${r.nombre}` };
     const h = historial[r.id] || { comercio: {}, upz: {}, minutos: null };
@@ -61,7 +67,7 @@ function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
     const s = {
       zona: enZona == null ? 0.5 : enZona ? 1 : 0,
       historial: (mc ? vecesCom / mc : 0) * 0.6 + (mu ? vecesUpz / mu : 0) * 0.25 + rapidez * 0.15,
-      cercania: 0.5, carga: Math.max(0, 1 - r.pedidos / reglas.max_pedidos),
+      cercania: 0.5, carga: Math.max(0, 1 - r.pedidos / (r.tope === SIN ? referencia * 1.5 : r.tope)),
     };
     // cercanía: a la parada más cercana que ya tenga hoy
     let cerca = null;
@@ -79,7 +85,7 @@ function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
     if (cerca && cerca.d < 2.5) razones.push({ peso: W.cercania * s.cercania, txt: `Cerca de ${cerca.nombre} (${cerca.d < 1 ? 'menos de 1' : cerca.d.toFixed(1).replace('.', ',')} km)` });
     if (!razones.length) razones.push({ peso: W.carga * s.carga, txt: r.pedidos ? 'Tenía espacio para más' : 'Estaba libre' });
     const txt = razones.sort((a, b) => b.peso - a.peso).slice(0, 2).map((x) => x.txt);
-    if (grande) txt.unshift(`Pasa el tope de ${reglas.max_pedidos}: va completo a quien estaba libre`);
+    if (grande) txt.unshift(`Pasa el tope de ${r.tope}: va completo a quien estaba libre`);
     return { total: total - (grande ? 0.01 : 0), razones: txt.slice(0, 2) };
   }
 
@@ -111,7 +117,7 @@ function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
   }
 
   const porRepartidor = [...estado.values()].map((r) => ({
-    id: r.id, nombre: r.nombre, zonas: [...r.zonas],
+    id: r.id, nombre: r.nombre, zonas: [...r.zonas], tope: r.tope === SIN ? null : r.tope,
     ya_tenia: (llevan[r.id] && llevan[r.id].pedidos) || 0,
     pedidos: r.asignadas.reduce((n, p) => n + p.pedidos.length, 0),
     paradas: r.asignadas.map((p) => ({ comercio_id: p.comercio_id, nombre: p.nombre, direccion: p.direccion, localidad: p.localidad, upz: p.upz, pedidos: p.pedidos, razones: p.razones })),

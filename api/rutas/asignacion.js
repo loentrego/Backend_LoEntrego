@@ -21,21 +21,22 @@ module.exports = [
   ['GET', /^\/api\/admin\/asignacion$/, async ({ req }) => {
     await sesion.exigir(req, 'admin');
     const hoy = (await uno(`SELECT ${HOY}::text AS d`)).d;
-    let equipo = await todos(`SELECT repartidor_id AS id, zonas FROM equipo_dia WHERE jornada = ${HOY}`);
+    let equipo = await todos(`SELECT repartidor_id AS id, zonas, max_paquetes FROM equipo_dia WHERE jornada = ${HOY}`);
     let sugerido = false;
     if (!equipo.length) {
       const ult = await uno(`SELECT max(jornada) AS j FROM equipo_dia WHERE jornada < ${HOY}`);
-      if (ult && ult.j) { equipo = await todos('SELECT repartidor_id AS id, zonas FROM equipo_dia WHERE jornada = $1', [ult.j]); sugerido = true; }
+      if (ult && ult.j) { equipo = await todos('SELECT repartidor_id AS id, zonas, max_paquetes FROM equipo_dia WHERE jornada = $1', [ult.j]); sugerido = true; }
     }
-    const porId = new Map(equipo.map((e) => [e.id, e.zonas]));
-    const reps = (await repartidoresActivos()).map((r) => ({ ...r, trabaja: porId.has(r.id), zonas: porId.get(r.id) || [] }));
+    const porId = new Map(equipo.map((e) => [e.id, e]));
+    const reps = (await repartidoresActivos()).map((r) => ({ ...r, trabaja: porId.has(r.id), zonas: porId.get(r.id)?.zonas || [], max_paquetes: porId.get(r.id)?.max_paquetes ?? null }));
     const territorios = await todos(`SELECT id, nombre, municipio, capas FROM territorios ORDER BY municipio, nombre`);
     const pendientes = await uno(`SELECT count(*) FILTER (WHERE repartidor_recoge_id IS NULL)::int AS sin_asignar, count(*)::int AS por_recoger
       FROM pedidos WHERE estado = 'por_recoger'`);
     return { jornada: hoy, equipo_marcado: !sugerido && equipo.length > 0, sugerido, repartidores: reps, reglas: await reglas(), territorios, pendientes };
   }],
 
-  // Guardar quién trabaja hoy: { repartidores: [{ id, zonas: [territorio_id…] }] } (los que no vengan, no trabajan)
+  // Guardar quién trabaja hoy: { repartidores: [{ id, zonas: [territorio_id…], max_paquetes?: número | null }] } (los que no vengan, no trabajan)
+  //  zonas y max_paquetes son opcionales: vacío = cualquiera / sin tope propio
   ['PUT', /^\/api\/admin\/asignacion\/equipo$/, async ({ req, ip, cuerpo }) => {
     const u = await sesion.exigir(req, 'admin');
     const lista = Array.isArray(cuerpo.repartidores) ? cuerpo.repartidores : null;
@@ -50,27 +51,35 @@ module.exports = [
       const ok = await todos('SELECT id FROM territorios WHERE id = ANY($1)', [zonasPedidas]);
       if (ok.length !== zonasPedidas.length) throw falla(422, 'Alguna zona no existe');
     }
+    const tope = (r) => {
+      if (r.max_paquetes == null || r.max_paquetes === '') return null;
+      const n = Number(r.max_paquetes);
+      if (!Number.isInteger(n) || n < 1 || n > 500) throw falla(422, 'El máximo de paquetes va de 1 a 500 (o vacío, sin límite)');
+      return n;
+    };
+    const topes = new Map(lista.map((r) => [String(r.id), tope(r)]));
     await tx(u.id, ip, async (c) => {
       await c.query(`DELETE FROM equipo_dia WHERE jornada = ${HOY} AND NOT (repartidor_id::text = ANY($1))`, [ids]);
       for (const r of lista) {
         const zonas = Array.isArray(r.zonas) ? [...new Set(r.zonas.map(String))].slice(0, 40) : [];
-        await c.query(`INSERT INTO equipo_dia (jornada, repartidor_id, zonas, creado_por) VALUES (${HOY}, $1, $2, $3)
-          ON CONFLICT (jornada, repartidor_id) DO UPDATE SET zonas = EXCLUDED.zonas`, [String(r.id), zonas, u.id]);
+        await c.query(`INSERT INTO equipo_dia (jornada, repartidor_id, zonas, max_paquetes, creado_por) VALUES (${HOY}, $1, $2, $3, $4)
+          ON CONFLICT (jornada, repartidor_id) DO UPDATE SET zonas = EXCLUDED.zonas, max_paquetes = EXCLUDED.max_paquetes`, [String(r.id), zonas, topes.get(String(r.id)), u.id]);
       }
     });
     return { ok: true, trabajan: ids.length };
   }],
 
-  // Reglas base: topes y pesos (0 a 5)
+  // Reglas base: topes (opcionales: null = sin límite) y pesos (0 a 5)
   ['PUT', /^\/api\/admin\/asignacion\/reglas$/, async ({ req, ip, cuerpo }) => {
     const u = await sesion.exigir(req, 'admin');
-    const ent = (k, min, max) => {
+    const ent = (k, min, max, opcional) => {
       if (!(k in cuerpo)) return undefined;
+      if (opcional && (cuerpo[k] === null || cuerpo[k] === '')) return null;
       const n = Number(cuerpo[k]);
       if (!Number.isInteger(n) || n < min || n > max) throw falla(422, `Valor no válido para ${k}`, { campos: { [k]: `Entre ${min} y ${max}` } });
       return n;
     };
-    const cambios = { max_pedidos: ent('max_pedidos', 1, 500), max_comercios: ent('max_comercios', 1, 100),
+    const cambios = { max_pedidos: ent('max_pedidos', 1, 500, true), max_comercios: ent('max_comercios', 1, 100, true),
       peso_zona: ent('peso_zona', 0, 5), peso_historial: ent('peso_historial', 0, 5), peso_cercania: ent('peso_cercania', 0, 5), peso_carga: ent('peso_carga', 0, 5),
       solo_su_zona: 'solo_su_zona' in cuerpo ? Boolean(cuerpo.solo_su_zona) : undefined };
     const cols = Object.keys(cambios).filter((k) => cambios[k] !== undefined);
@@ -83,7 +92,7 @@ module.exports = [
   ['POST', /^\/api\/admin\/asignacion\/propuesta$/, async ({ req, cuerpo }) => {
     await sesion.exigir(req, 'admin');
     const rehacer = Boolean(cuerpo && cuerpo.rehacer);
-    const equipo = await todos(`SELECT u.id, u.nombre, e.zonas FROM equipo_dia e JOIN usuarios u ON u.id = e.repartidor_id
+    const equipo = await todos(`SELECT u.id, u.nombre, e.zonas, e.max_paquetes FROM equipo_dia e JOIN usuarios u ON u.id = e.repartidor_id
       WHERE e.jornada = ${HOY} AND u.estado = 'activo' ORDER BY u.nombre`);
     if (!equipo.length) throw falla(409, 'Primero marca quién trabaja hoy');
     const paradas = (await todos(`

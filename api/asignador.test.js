@@ -68,3 +68,15 @@ test('sin equipo: nada se asigna y lo explica', () => {
   assert.strictEqual(r.sin_asignar.length, paradas.length);
   assert.ok(/No hay repartidores/.test(r.sin_asignar[0].razon));
 });
+
+test('topes opcionales: el tope propio de cada repartidor manda; sin topes no queda nada sin asignar', () => {
+  const total = paradas.reduce((n, p) => n + p.pedidos.length, 0);
+  const libres = proponer({ equipo, paradas, reglas: { ...REGLAS, max_pedidos: null, max_comercios: null } });
+  assert.strictEqual(libres.sin_asignar.length, 0);
+  assert.strictEqual(libres.por_repartidor.reduce((n, r) => n + r.pedidos, 0), total);
+  assert.ok(libres.por_repartidor.every((r) => r.tope === null));
+  const conTope = proponer({ equipo: equipo.map((r, i) => (i === 0 ? { ...r, max_paquetes: 3 } : r)), paradas, reglas: { ...REGLAS, max_pedidos: null, max_comercios: null } });
+  const ana = conTope.por_repartidor[0];
+  assert.strictEqual(ana.tope, 3);
+  assert.ok(ana.pedidos <= 3, `llevó ${ana.pedidos}`);
+});
