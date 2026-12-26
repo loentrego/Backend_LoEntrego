@@ -15,6 +15,7 @@ const RUTAS = [
   ...require('./rutas/admin'),
   ...require('./rutas/sistema'),
   ...require('./rutas/publico'),
+  ...require('./rutas/asignacion'),
   ...require('./rutas/pedidos'),
 ];
 
