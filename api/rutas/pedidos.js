@@ -33,7 +33,7 @@ const CAMPOS = `
   (SELECT json_build_object('motivo', ev.motivo, 'nota', ev.nota, 'ocurrido', ev.ocurrido)
      FROM pedido_eventos ev WHERE ev.pedido_id = p.id ORDER BY ev.ocurrido DESC LIMIT 1) AS novedad,
   (SELECT count(*)::int FROM pedido_eventos ev WHERE ev.pedido_id = p.id) AS novedades,
-  ep.metodo_pago, (ep.foto_lugar IS NOT NULL) AS foto_lugar, (ep.foto_persona IS NOT NULL) AS foto_persona, (ep.foto_pago IS NOT NULL) AS foto_pago`;
+  ep.metodo_pago, ep.efectivo_recibido::float AS efectivo_recibido, (ep.foto_lugar IS NOT NULL) AS foto_lugar, (ep.foto_persona IS NOT NULL) AS foto_persona, (ep.foto_pago IS NOT NULL) AS foto_pago`;
 const DESDE = `
   FROM pedidos p JOIN comercios c ON c.id = p.comercio_id JOIN usuarios uc ON uc.id = c.id
   JOIN solicitudes s ON s.id = p.solicitud_id   -- número de solicitud: los pedidos del comercio en esa jornada
@@ -316,7 +316,7 @@ module.exports = [
     if (!['entregado', 'devolucion'].includes(nuevo)) throw falla(422, 'Estado no válido');
     if (nuevo === 'entregado' && !['en_reparto', 'devolucion'].includes(p.estado)) throw falla(409, 'Ese pedido no está en reparto');
     if (nuevo === 'devolucion' && p.estado !== 'en_reparto') throw falla(409, 'Ese pedido no está en reparto');
-    let motivo = null, nota = null, metodo = null;
+    let motivo = null, nota = null, metodo = null, efectivo = null;
     if (nuevo === 'entregado') {
       // Prueba de entrega: foto del lugar y de quien recibe; si había que cobrar, foto del pago y cómo pagó
       const ep = await uno(`SELECT ep.foto_lugar, ep.foto_persona, ep.foto_pago, p.cobro::float AS cobro
@@ -325,6 +325,14 @@ module.exports = [
       metodo = cobra ? (['efectivo', 'virtual'].includes(cuerpo.metodo_pago) ? cuerpo.metodo_pago : null) : 'ya_pagado';
       const faltan = [!ep.foto_lugar && 'la foto del lugar', !ep.foto_persona && 'la foto de quien recibe', cobra && !ep.foto_pago && 'la foto del pago', !metodo && 'cómo pagó'].filter(Boolean);
       if (faltan.length) throw falla(422, `Falta ${faltan.join(', ').replace(/, ([^,]*)$/, ' y $1')}`);
+      // En efectivo: cuánto le dio el cliente (no puede ser menos de lo que había que cobrar)
+      if (metodo === 'efectivo') {
+        const rec = Number(cuerpo.efectivo_recibido);
+        if (!Number.isFinite(rec) || rec <= 0) throw falla(422, 'Escribe cuánto efectivo te dio el cliente', { campos: { efectivo_recibido: 'Escribe cuánto recibiste' } });
+        if (rec < ep.cobro) throw falla(422, `Falta plata: había que cobrar ${ep.cobro.toLocaleString('es-CO')}`, { campos: { efectivo_recibido: 'Es menos de lo que había que cobrar' } });
+        if (rec > ep.cobro + 500000) throw falla(422, 'Revisa el valor: es mucho más de lo que había que cobrar', { campos: { efectivo_recibido: 'Revisa el valor' } });
+        efectivo = Math.round(rec);
+      }
     }
     if (nuevo === 'devolucion') {
       motivo = MOTIVOS.includes(cuerpo.motivo) ? cuerpo.motivo : null;
@@ -334,7 +342,7 @@ module.exports = [
     }
     await tx(u.id, ip, async (c) => {
       await c.query('UPDATE pedidos SET estado = $2 WHERE id = $1', [params[0], nuevo]);
-      if (metodo) await c.query('UPDATE entrega_pruebas SET metodo_pago = $2, actualizado = now() WHERE pedido_id = $1', [params[0], metodo]);
+      if (metodo) await c.query('UPDATE entrega_pruebas SET metodo_pago = $2, efectivo_recibido = $3, actualizado = now() WHERE pedido_id = $1', [params[0], metodo, efectivo]);
       if (motivo) await c.query('INSERT INTO pedido_eventos (pedido_id, usuario_id, motivo, nota) VALUES ($1, $2, $3, $4)', [params[0], u.id, motivo, nota]);
     });
     return unPedidoRep(params[0], u.id);
