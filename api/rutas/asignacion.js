@@ -69,7 +69,7 @@ module.exports = [
     return { ok: true, trabajan: ids.length };
   }],
 
-  // Reglas base: topes (opcionales: null = sin límite) y pesos (0 a 5)
+  // Reglas base: topes (opcionales: null = sin límite) y «solo su zona». Los pesos son internos (asignador.js).
   ['PUT', /^\/api\/admin\/asignacion\/reglas$/, async ({ req, ip, cuerpo }) => {
     const u = await sesion.exigir(req, 'admin');
     const ent = (k, min, max, opcional) => {

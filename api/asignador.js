@@ -5,7 +5,7 @@
 //  Salida: una propuesta por repartidor con el porqué de cada parada, y lo que no se pudo asignar (y por qué).
 //
 //  Cada parada se le da al repartidor con mejor puntaje. El puntaje suma cuatro criterios, cada uno de 0 a 1,
-//  multiplicado por el peso que eligió el admin (0 a 5):
+//  multiplicado por un peso interno (el admin no los toca; ver PESOS):
 //   · zona:      cae en sus zonas (1), no cae (0); sin zonas elegidas cuenta neutro (0,5).
 //   · historial: cuántas veces lo recogió en 30 días en ese comercio y en esa UPZ, comparado con el resto, y qué tan
 //                rápido suele recoger desde que se le asigna.
@@ -15,6 +15,10 @@
 //  paradas y, si el admin lo pide, "solo su zona". Un tope vacío es sin límite.
 //  Un comercio va completo a un solo repartidor (todas sus recogidas de hoy en una sola parada).
 'use strict';
+
+// Pesos internos. Primero quien conoce el comercio; luego repartir parejo (nadie con 5 mientras otro tiene 0)
+// y que quede cerca de sus otras paradas; la zona solo cuenta para quien tenga zonas elegidas.
+const PESOS = { historial: 5, carga: 4, cercania: 3, zona: 3 };
 
 const R_TIERRA = 6371;
 function km(a, b) {
@@ -34,7 +38,7 @@ const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
  * @param {{max_pedidos,max_comercios,solo_su_zona,peso_zona,peso_historial,peso_cercania,peso_carga}} e.reglas
  */
 function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
-  const W = { zona: reglas.peso_zona, historial: reglas.peso_historial, cercania: reglas.peso_cercania, carga: reglas.peso_carga };
+  const W = PESOS;
   const SIN = Infinity;
   const topeDe = (r) => r.max_paquetes || reglas.max_pedidos || SIN;          // el suyo, si no el general, si no sin límite
   const maxParadas = reglas.max_comercios || SIN;
@@ -67,7 +71,9 @@ function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
     const s = {
       zona: enZona == null ? 0.5 : enZona ? 1 : 0,
       historial: (mc ? vecesCom / mc : 0) * 0.6 + (mu ? vecesUpz / mu : 0) * 0.25 + rapidez * 0.15,
-      cercania: 0.5, carga: Math.max(0, 1 - r.pedidos / (r.tope === SIN ? referencia * 1.5 : r.tope)),
+      cercania: 0.5,
+      // parejo: por encima de su parte justa (o de su tope) resta, así no se le carga todo al mismo
+      carga: Math.max(-1, 1 - (r.pedidos + n / 2) / Math.min(r.tope, referencia)),
     };
     // cercanía: a la parada más cercana que ya tenga hoy
     let cerca = null;
@@ -130,4 +136,4 @@ function proponer({ equipo, paradas, llevan = {}, historial = {}, reglas }) {
   };
 }
 
-module.exports = { proponer, km };
+module.exports = { proponer, km, PESOS };
