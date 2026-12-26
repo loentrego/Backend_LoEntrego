@@ -80,3 +80,17 @@ test('topes opcionales: el tope propio de cada repartidor manda; sin topes no qu
   assert.strictEqual(ana.tope, 3);
   assert.ok(ana.pedidos <= 3, `llevó ${ana.pedidos}`);
 });
+
+test('quien llega a un sector se lleva todo lo de ahí (no 2 aquí y 3 allá entre varios)', () => {
+  const C = { N: [4.70, -74.04], C: [4.64, -74.065], S: [4.62, -74.15] };
+  const ps = []; let k = 0;
+  for (const [z, n] of [['N', 7], ['C', 4], ['S', 5]]) for (let i = 0; i < n; i++) {
+    ps.push({ comercio_id: z + i, nombre: z + i, punto: P(C[z][0] + (i % 3) * 0.004, C[z][1] + (i % 2) * 0.004), pedidos: Array.from({ length: 1 + (k++ % 3) }, (_, j) => z + i + j) });
+  }
+  const r = proponer({ equipo: equipo.map((e) => ({ ...e, zonas: [] })), paradas: ps, reglas: { solo_su_zona: false } });
+  for (const z of ['N', 'C', 'S']) {
+    const de = new Set(r.por_repartidor.filter((x) => x.paradas.some((p) => p.comercio_id.startsWith(z))).map((x) => x.id));
+    assert.strictEqual(de.size, 1, `el sector ${z} quedó partido`);
+  }
+  assert.strictEqual(r.resumen.sin_asignar, 0);
+});
