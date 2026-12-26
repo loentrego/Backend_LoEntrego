@@ -3,12 +3,14 @@
 //  2. Ajusta las reglas base (reglas_asignacion): topes y cuánto pesa cada criterio.
 //  3. Pide la propuesta: el motor (../asignador.js) reparte las paradas con las reglas y el historial de 30 días.
 //  4. Revisa el resumen, mueve lo que quiera y confirma con POST /api/admin/despacho/asignar (el mismo de siempre).
-//  No se guarda ninguna coordenada: la cercanía usa un punto dentro de la UPZ (o localidad) del comercio.
+//  Cercanía: el punto real del comercio (guardado máximo 30 días, geo.puntosComercios); si no lo hay, un punto
+//  dentro de su UPZ (o localidad).
 'use strict';
 const { uno, todos, tx } = require('../db');
 const sesion = require('../sesion');
 const { falla } = require('../http');
 const { proponer } = require('../asignador');
+const geo = require('../geo');
 
 const HOY = 'jornada_de(now())';
 const repartidoresActivos = () => todos(`SELECT u.id, u.nombre FROM usuarios u JOIN repartidores r ON r.usuario_id = u.id
@@ -110,15 +112,19 @@ module.exports = [
     const llevan = {};
     if (!rehacer) {
       for (const r of await todos(`
-        SELECT p.repartidor_recoge_id::text AS rep, uc.nombre, count(*)::int AS n, ST_Y(${PUNTO}) AS lat, ST_X(${PUNTO}) AS lon
+        SELECT p.repartidor_recoge_id::text AS rep, p.comercio_id::text AS comercio_id, c.direccion, uc.nombre, count(*)::int AS n, ST_Y(${PUNTO}) AS lat, ST_X(${PUNTO}) AS lon
           FROM pedidos p JOIN comercios c ON c.id = p.comercio_id JOIN usuarios uc ON uc.id = c.id
           LEFT JOIN territorios tl ON tl.id = c.localidad_id LEFT JOIN territorios tu ON tu.id = c.upz_id
          WHERE p.estado = 'por_recoger' AND p.repartidor_recoge_id IS NOT NULL
-         GROUP BY 1, 2, tl.contorno, tu.contorno`)) {
+         GROUP BY 1, 2, 3, 4, tl.contorno, tu.contorno`)) {
         const l = (llevan[r.rep] ||= { pedidos: 0, paradas: [] });
-        l.pedidos += r.n; l.paradas.push({ nombre: r.nombre, punto: r.lat != null ? { lat: r.lat, lon: r.lon } : null });
+        l.pedidos += r.n; l.paradas.push({ comercio_id: r.comercio_id, direccion: r.direccion, nombre: r.nombre, punto: r.lat != null ? { lat: r.lat, lon: r.lon } : null });
       }
     }
+    // Puntos reales de los comercios (de la caché de 30 días o consultando de nuevo); si falta, queda el de la UPZ
+    const todasParadas = [...paradas, ...Object.values(llevan).flatMap((l) => l.paradas)];
+    const reales = await geo.puntosComercios(todasParadas.map((p) => ({ id: p.comercio_id, direccion: p.direccion })));
+    for (const p of todasParadas) { const r = reales.get(String(p.comercio_id)); if (r) p.punto = r; }
     // Historial de 30 días: dónde ha recogido cada uno y qué tan rápido (de asignado a recogido)
     const historial = {};
     for (const h of await todos(`

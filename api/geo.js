@@ -1,13 +1,14 @@
 // LoEntrego · API — ubicar una dirección con Google Geocoding y saber en qué área, localidad y UPZ cae
 //  · La llave vive solo en el servidor (/srv/loentrego/.env → GOOGLE_GEOCODING_KEY), restringida a la IP del VPS.
-//  · Las coordenadas se usan en el momento para saber el área, la localidad/UPZ y la tarifa, y no se guardan en ninguna
-//    parte: el repartidor navega con la dirección escrita. Por eso no hace falta el número exacto de la puerta: basta con
+//  · Las coordenadas se usan en el momento para saber el área, la localidad/UPZ y la tarifa. Las de los clientes no se
+//    guardan; la del comercio (punto de recogida) se guarda máximo 30 días para armar recorridos (puntosComercios).
+//    El repartidor navega con la dirección escrita. Por eso no hace falta el número exacto de la puerta: basta con
 //    que Google ubique la calle, el cruce o el barrio. Solo se rechaza cuando lo único que encuentra es la ciudad entera.
 //  · Antes de buscar se ordena la dirección (abreviaturas, "#", Sur/Este) y, si el primer intento no es exacto, se
 //    prueban esas variantes y se queda con el mejor resultado.
 //  · GEOCODING_URL permite apuntar a un simulador en las pruebas (nunca en producción).
 'use strict';
-const { uno } = require('./db');
+const { uno, todos, q } = require('./db');
 const { falla } = require('./http');
 
 const URL_GEO = process.env.GEOCODING_URL || 'https://maps.googleapis.com/maps/api/geocode/json';
@@ -102,4 +103,32 @@ async function ubicarEnArea(punto, campo = 'direccion') {
   return { area, localidad_id: t ? t.localidad_id : null, upz_id: t ? t.upz_id : null };
 }
 
-module.exports = { ubicar, ubicarEnArea, normalizar, variantes, nivel };
+// ---------- Punto de recogida de los comercios (guardado máximo 30 días) ----------
+//  Para la asignación de recogidas: distancias reales entre comercios. Se reutiliza mientras tenga menos de 30 días
+//  y la dirección no haya cambiado; si no, se vuelve a consultar a Google. Lo vencido se borra.
+const DIAS_UBICACION = 30;
+async function puntosComercios(comercios, maxConsultas = 60) {
+  const ids = [...new Set(comercios.map((c) => String(c.id)))];
+  const puntos = new Map();
+  if (!ids.length) return puntos;
+  await q(`DELETE FROM ubicacion_comercio WHERE guardado < now() - interval '${DIAS_UBICACION} days'`);
+  const guardados = await todos('SELECT comercio_id::text AS id, direccion, lat, lon FROM ubicacion_comercio WHERE comercio_id::text = ANY($1)', [ids]);
+  const porId = new Map(guardados.map((g) => [g.id, g]));
+  let consultas = 0;
+  for (const c of comercios) {
+    const id = String(c.id), g = porId.get(id);
+    if (puntos.has(id)) continue;
+    if (g && g.direccion === c.direccion) { puntos.set(id, { lat: g.lat, lon: g.lon }); continue; }
+    if (!process.env.GOOGLE_GEOCODING_KEY || consultas >= maxConsultas) continue;   // sin llave o al límite: queda el punto de la UPZ
+    consultas++;
+    try {
+      const p = await ubicar(c.direccion, '');
+      puntos.set(id, { lat: p.lat, lon: p.lon });
+      await q(`INSERT INTO ubicacion_comercio (comercio_id, direccion, lat, lon) VALUES ($1, $2, $3, $4)
+        ON CONFLICT (comercio_id) DO UPDATE SET direccion = EXCLUDED.direccion, lat = EXCLUDED.lat, lon = EXCLUDED.lon, guardado = now()`, [id, c.direccion, p.lat, p.lon]);
+    } catch { /* si no se puede ubicar, se usa el punto de su UPZ */ }
+  }
+  return puntos;
+}
+
+module.exports = { ubicar, ubicarEnArea, normalizar, variantes, nivel, puntosComercios };
