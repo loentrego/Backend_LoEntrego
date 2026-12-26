@@ -424,6 +424,17 @@ module.exports = [
   //  Por solicitud, dos booleanos para trabajar recogida y entrega por separado (y por partes):
   //  recogida_completa = ya no queda ninguno por recoger · entrega_completa = todos cerrados (entregado, no entregado o cancelado).
   //  antes_de: AAAA-MM-DD (sin incluirlo; vacío = desde hoy) · de a 7 jornadas.
+  // Calendario del admin: por cada día del mes, cuántos pedidos hubo y cuántos siguen en curso
+  ['GET', /^\/api\/admin\/historial\/dias$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const mes = url.searchParams.get('mes') || '';
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(mes)) throw falla(422, 'Mes no válido (AAAA-MM)');
+    const filas = await todos(`SELECT s.jornada::text AS dia, count(*)::int AS pedidos,
+        count(*) FILTER (WHERE p.estado NOT IN ('entregado', 'no_entregado', 'cancelado'))::int AS abiertos
+      FROM pedidos p JOIN solicitudes s ON s.id = p.solicitud_id
+      WHERE s.jornada >= $1::date AND s.jornada < ($1::date + interval '1 month') GROUP BY 1`, [`${mes}-01`]);
+    return { dias: Object.fromEntries(filas.map((f) => [f.dia, { pedidos: f.pedidos, abiertos: f.abiertos }])) };
+  }],
   ['GET', /^\/api\/admin\/historial$/, async ({ req, url }) => {
     await sesion.exigir(req, 'admin');
     const antes = url.searchParams.get('antes_de') || '';
@@ -438,7 +449,10 @@ module.exports = [
       filtro = `(strpos(${plano("p.destinatario_nombre || ' ' || p.direccion || ' ' || uc.nombre")}, ${plano('$2::text')}) > 0
         OR (length($3::text) >= 3 AND strpos(p.codigo, $3::text) > 0) OR (length($4::text) >= 3 AND strpos(s.codigo, $4::text) > 0))`;
     }
-    const dias = (await todos(`SELECT DISTINCT s.jornada::text AS dia FROM pedidos p JOIN solicitudes s ON s.id = p.solicitud_id JOIN usuarios uc ON uc.id = p.comercio_id
+    // dia: un solo día (el que se eligió en el calendario), aunque no tenga pedidos
+    const dia = url.searchParams.get('dia') || '';
+    if (dia && !(/^\d{4}-\d{2}-\d{2}$/.test(dia) && new Date(`${dia}T00:00:00Z`).toISOString().slice(0, 10) === dia)) throw falla(422, 'Esa fecha no es válida');
+    const dias = dia ? [dia] : (await todos(`SELECT DISTINCT s.jornada::text AS dia FROM pedidos p JOIN solicitudes s ON s.id = p.solicitud_id JOIN usuarios uc ON uc.id = p.comercio_id
       WHERE s.jornada < coalesce($1::date, jornada_de(now()) + 1) AND ${filtro} ORDER BY 1 DESC LIMIT 8`, [antes || null, ...pb])).map((d) => d.dia);
     const ver = dias.slice(0, 7);
     if (!ver.length) return { dias: [], hay_mas: false };
