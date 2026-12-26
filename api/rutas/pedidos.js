@@ -420,6 +420,49 @@ module.exports = [
     await sesion.exigir(req, 'admin');
     return { pedidos: await todos(`SELECT ${CAMPOS} ${DESDE} WHERE ${VIGENTE} ORDER BY p.creado DESC LIMIT 1000`) };
   }],
+  // Historial por día: cada jornada con sus solicitudes (número + comercio) y los pedidos de cada una.
+  //  Por solicitud, dos booleanos para trabajar recogida y entrega por separado (y por partes):
+  //  recogida_completa = ya no queda ninguno por recoger · entrega_completa = todos cerrados (entregado, no entregado o cancelado).
+  //  antes_de: AAAA-MM-DD (sin incluirlo; vacío = desde hoy) · de a 7 jornadas.
+  ['GET', /^\/api\/admin\/historial$/, async ({ req, url }) => {
+    await sesion.exigir(req, 'admin');
+    const antes = url.searchParams.get('antes_de') || '';
+    if (antes && !(/^\d{4}-\d{2}-\d{2}$/.test(antes) && new Date(`${antes}T00:00:00Z`).toISOString().slice(0, 10) === antes)) throw falla(422, 'Esa fecha no es válida');
+    const dias = (await todos(`SELECT DISTINCT jornada::text AS dia FROM solicitudes
+      WHERE jornada < coalesce($1::date, jornada_de(now()) + 1) ORDER BY 1 DESC LIMIT 8`, [antes || null])).map((d) => d.dia);
+    const ver = dias.slice(0, 7);
+    if (!ver.length) return { dias: [], hay_mas: false };
+    const filas = await todos(`SELECT ${CAMPOS} ${DESDE} WHERE s.jornada = ANY($1::date[]) ORDER BY s.jornada DESC, uc.nombre, p.codigo`, [ver]);
+    const CERRADOS = ['entregado', 'no_entregado', 'cancelado'];
+    const porDia = new Map(ver.map((d) => [d, new Map()]));
+    for (const f of filas) {
+      const sols = porDia.get(f.jornada);
+      if (!sols) continue;
+      if (!sols.has(f.solicitud)) sols.set(f.solicitud, { codigo: f.solicitud, comercio: f.comercio, comercio_id: f.comercio_id, pedidos: [] });
+      sols.get(f.solicitud).pedidos.push(f);
+    }
+    return {
+      hay_mas: dias.length > 7,
+      dias: ver.map((dia) => {
+        const solicitudes = [...porDia.get(dia).values()].map((s) => {
+          const vivos = s.pedidos.filter((p) => p.estado !== 'cancelado');
+          return {
+            ...s,
+            recogida_completa: s.pedidos.every((p) => p.estado !== 'por_recoger'),
+            entrega_completa: s.pedidos.every((p) => CERRADOS.includes(p.estado)),
+            recogidos: vivos.filter((p) => p.estado !== 'por_recoger').length,
+            entregados: s.pedidos.filter((p) => p.estado === 'entregado').length,
+            total: s.pedidos.length,
+            cobro: vivos.reduce((t, p) => t + (p.cobro || 0), 0),
+          };
+        });
+        const ps = solicitudes.flatMap((s) => s.pedidos);
+        return { dia, solicitudes, pedidos: ps.length, entregados: ps.filter((p) => p.estado === 'entregado').length,
+          fallidos: ps.filter((p) => ['no_entregado', 'cancelado'].includes(p.estado)).length,
+          abiertos: ps.filter((p) => !CERRADOS.includes(p.estado)).length };
+      }),
+    };
+  }],
   // Métricas de repartidores y comercios en un periodo (todo calculado en la base)
   ['GET', /^\/api\/admin\/metricas$/, async ({ req, url }) => {
     await sesion.exigir(req, 'admin');
