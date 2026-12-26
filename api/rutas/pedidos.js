@@ -428,11 +428,21 @@ module.exports = [
     await sesion.exigir(req, 'admin');
     const antes = url.searchParams.get('antes_de') || '';
     if (antes && !(/^\d{4}-\d{2}-\d{2}$/.test(antes) && new Date(`${antes}T00:00:00Z`).toISOString().slice(0, 10) === antes)) throw falla(422, 'Esa fecha no es válida');
-    const dias = (await todos(`SELECT DISTINCT jornada::text AS dia FROM solicitudes
-      WHERE jornada < coalesce($1::date, jornada_de(now()) + 1) ORDER BY 1 DESC LIMIT 8`, [antes || null])).map((d) => d.dia);
+    // buscar: nombre, dirección, comercio, número de solicitud o guía (sin tildes ni mayúsculas); solo trae los días con coincidencias
+    const buscar = String(url.searchParams.get('buscar') || '').trim().slice(0, 60);
+    const plano = (x) => `translate(lower(${x}), 'áéíóúüñ', 'aeiouun')`;
+    let filtro = 'TRUE';
+    const pb = [];
+    if (buscar) {
+      pb.push(buscar, digitos(buscar) || '-', buscar.toUpperCase().replace(/[^0-9A-Z]/g, '') || '-');
+      filtro = `(strpos(${plano("p.destinatario_nombre || ' ' || p.direccion || ' ' || uc.nombre")}, ${plano('$2::text')}) > 0
+        OR (length($3::text) >= 3 AND strpos(p.codigo, $3::text) > 0) OR (length($4::text) >= 3 AND strpos(s.codigo, $4::text) > 0))`;
+    }
+    const dias = (await todos(`SELECT DISTINCT s.jornada::text AS dia FROM pedidos p JOIN solicitudes s ON s.id = p.solicitud_id JOIN usuarios uc ON uc.id = p.comercio_id
+      WHERE s.jornada < coalesce($1::date, jornada_de(now()) + 1) AND ${filtro} ORDER BY 1 DESC LIMIT 8`, [antes || null, ...pb])).map((d) => d.dia);
     const ver = dias.slice(0, 7);
     if (!ver.length) return { dias: [], hay_mas: false };
-    const filas = await todos(`SELECT ${CAMPOS} ${DESDE} WHERE s.jornada = ANY($1::date[]) ORDER BY s.jornada DESC, uc.nombre, p.codigo`, [ver]);
+    const filas = await todos(`SELECT ${CAMPOS} ${DESDE} WHERE s.jornada = ANY($1::date[]) AND ${filtro.replace(/\$(\d)/g, (_, n) => '$' + n)} ORDER BY s.jornada DESC, uc.nombre, p.codigo`, [ver, ...pb]);
     const CERRADOS = ['entregado', 'no_entregado', 'cancelado'];
     const porDia = new Map(ver.map((d) => [d, new Map()]));
     for (const f of filas) {
